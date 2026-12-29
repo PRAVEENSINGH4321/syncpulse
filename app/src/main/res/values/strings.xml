@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">SyncPulse</string>
+    <string name="notif_channel_host_name">SyncPulse Host Broadcast</string>
+    <string name="notif_channel_host_desc">Keeps audio capture and room sync running while hosting.</string>
+    <string name="notif_channel_client_name">SyncPulse Synced Playback</string>
+    <string name="notif_channel_client_desc">Keeps synced music playing outdoors with the screen off.</string>
+</resources>
