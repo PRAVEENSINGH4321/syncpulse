@@ -1,7 +1,13 @@
 package com.syncpulse.app.ui.screens
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.provider.Settings
 import android.util.Size
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -46,7 +52,9 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -65,7 +73,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -230,16 +237,85 @@ fun JoinRoomScreen(
 
             val displayError = scannedError ?: clientState.errorMessage
             if (displayError != null && !isBusy) {
+                val failedInvite = clientState.lastInvite
                 GlassCard(
                     modifier = Modifier.fillMaxWidth(),
                     borderColor = DangerRose.copy(alpha = 0.55f),
                     backgroundColor = DangerRose.copy(alpha = 0.12f),
                     contentPadding = PaddingValues(14.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.Top) {
-                        Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = DangerRose)
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(displayError, style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.Top) {
+                            Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = DangerRose)
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(displayError, style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                        }
+                        if (failedInvite != null && !failedInvite.ssid.isNullOrBlank()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(ElevatedPlum.copy(alpha = 0.8f))
+                                    .padding(10.dp)
+                            ) {
+                                Text(
+                                    text = "Hotspot: ${failedInvite.ssid}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = TextPrimary
+                                )
+                                if (!failedInvite.passphrase.isNullOrBlank()) {
+                                    Text(
+                                        text = "Password: ${failedInvite.passphrase}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = LaserCyan
+                                    )
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    try {
+                                        context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+                                    } catch (_: Exception) {
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Wi-Fi Settings", color = TextPrimary)
+                            }
+                            val failedPass = failedInvite?.passphrase
+                            if (!failedPass.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("Hotspot Password", failedPass))
+                                        Toast.makeText(context, "Copied hotspot password", Toast.LENGTH_SHORT).show()
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Copy Pass", color = LaserCyan)
+                                }
+                            }
+                        }
+                        if (failedInvite != null) {
+                            Button(
+                                onClick = {
+                                    scannedError = null
+                                    onJoinInvite(failedInvite)
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = ElectricPurple),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Retry Auto-Connect", fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
             }
@@ -276,7 +352,7 @@ fun JoinRoomScreen(
                         }
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = "Offline ZXing scanner • First connect to the host's Hotspot or Wi-Fi network.",
+                            text = "Offline ZXing scanner • Scanning a host QR automatically asks to join its Hotspot Wi-Fi.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextSecondary
                         )
@@ -346,11 +422,11 @@ fun JoinRoomScreen(
 
                     OutlinedTextField(
                         value = roomCodeInput,
-                        onValueChange = { roomCodeInput = it.uppercase().take(12) },
-                        label = { Text("Room Code (e.g. A7K-9M2)") },
+                        onValueChange = { roomCodeInput = it.filter(Char::isDigit).take(4) },
+                        label = { Text("4-Digit Room Code (e.g. 4829)") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(
-                            capitalization = KeyboardCapitalization.Characters
+                            keyboardType = KeyboardType.Number
                         ),
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth()
@@ -400,8 +476,8 @@ fun JoinRoomScreen(
                         onClick = {
                             scannedError = null
                             val normalizedCode = SyncProtocol.normalizeCode(roomCodeInput)
-                            if (normalizedCode.length < 4) {
-                                scannedError = "Enter the 6-character room code shown on the host phone."
+                            if (normalizedCode.length != 4) {
+                                scannedError = "Enter the 4-digit numeric room code shown on the host phone."
                                 return@Button
                             }
                             if (hostIpInput.isBlank()) {

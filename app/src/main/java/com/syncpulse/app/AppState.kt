@@ -130,7 +130,8 @@ data class ClientUiState(
     val trackTitle: String = "",
     val amplitude: Float = 0f,
     val statusMessage: String = "Not connected",
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val lastInvite: RoomInvite? = null
 )
 
 data class PermissionStatusSnapshot(

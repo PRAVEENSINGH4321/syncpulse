@@ -13,11 +13,11 @@ class SyncProtocolTest {
 
     @Test
     fun roomCodeNormalizationAndFormatting() {
-        assertEquals("A7K9M2", SyncProtocol.normalizeCode(" a7k-9m2 "))
-        assertEquals("A7K-9M2", SyncProtocol.formatRoomCode("a7k9m2"))
-        val generated = SyncProtocol.generateRoomCode(6)
-        assertEquals(6, generated.length)
-        assertTrue(generated.none { it in listOf('0', 'O', '1', 'I') })
+        assertEquals("4829", SyncProtocol.normalizeCode(" 48-29_ "))
+        assertEquals("4829", SyncProtocol.formatRoomCode("48-29"))
+        val generated = SyncProtocol.generateRoomCode(4)
+        assertEquals(4, generated.length)
+        assertTrue(generated.all { it.isDigit() })
     }
 
     @Test
@@ -26,8 +26,8 @@ class SyncProtocolTest {
             hostIp = "192.168.43.1",
             udpPort = 47820,
             tcpPort = 47821,
-            token = "K7M9P2",
-            roomCode = "K7M9P2",
+            token = "4829",
+            roomCode = "4829",
             ssid = "AndroidShare_4821",
             passphrase = "pass&word=123",
             hostName = "Alex's Pixel"
@@ -68,7 +68,7 @@ class SyncProtocolTest {
         assertArrayEquals(payload, decodedAudio.payload)
 
         val status = SyncProtocol.Packet.ClientStatus(
-            token = "K7M9P2",
+            token = "4829",
             deviceId = "dev-123",
             deviceName = "Maya's Phone",
             statusFlags = SyncProtocol.CLIENT_FLAG_CALL_MUTED,

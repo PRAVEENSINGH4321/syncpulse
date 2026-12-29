@@ -118,21 +118,42 @@ class SyncPulseHostService : Service() {
 
     fun startOrRestartHotspot() {
         hotspotManager.startLocalOnlyHotspot { info ->
-            val ip = hotspotManager.findBestLocalIpv4()
+            val initialIp = hotspotManager.findBestLocalIpv4()
             app.updateHostState { state ->
                 state.copy(
-                    hostIp = ip,
+                    hostIp = initialIp,
                     transportMode = if (info.active) NetworkTransportMode.LOCAL_HOTSPOT else NetworkTransportMode.LOCAL_WIFI,
                     hotspotActive = info.active,
                     hotspotSsid = info.ssid,
                     hotspotPassphrase = info.passphrase,
                     hotspotError = info.error,
                     statusMessage = when {
-                        info.active -> "Local Hotspot active • Ready to share QR"
+                        info.active -> "Local Hotspot active • Share QR or 4-digit code"
                         info.error != null -> "Using local Wi-Fi network"
                         else -> "Hotspot stopped • Using local Wi-Fi"
                     }
                 )
+            }
+            if (info.active) {
+                // SoftAP interfaces often receive their IPv4 address 500–2000ms after onStarted()
+                sendExecutor.execute {
+                    repeat(12) {
+                        val apIp = hotspotManager.findBestLocalIpv4(preferApOnly = true)
+                        if (apIp.isNotBlank()) {
+                            app.updateHostState { it.copy(hostIp = apIp) }
+                            return@execute
+                        }
+                        try {
+                            Thread.sleep(350)
+                        } catch (_: InterruptedException) {
+                            return@execute
+                        }
+                    }
+                    val fallbackIp = hotspotManager.findBestLocalIpv4()
+                    if (fallbackIp != "127.0.0.1") {
+                        app.updateHostState { it.copy(hostIp = fallbackIp) }
+                    }
+                }
             }
         }
     }
@@ -235,7 +256,7 @@ class SyncPulseHostService : Service() {
         acquireWakeLock()
         hotspotManager.acquireMulticastLock()
 
-        val generated = SyncProtocol.generateRoomCode(6)
+        val generated = SyncProtocol.generateRoomCode(4)
         roomCode = generated
         sessionToken = generated
         val ip = hotspotManager.findBestLocalIpv4()

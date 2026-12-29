@@ -48,24 +48,20 @@ object SyncProtocol {
     const val CLIENT_FLAG_TIGHTLY_LOCKED = 1 shl 1
     const val CLIENT_FLAG_CALL_MUTED = 1 shl 2
 
-    private const val ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    private val secureRandom = SecureRandom()
-
-    fun generateRoomCode(length: Int = 6): String {
+    fun generateRoomCode(length: Int = 4): String {
+        // Plain numeric digits only (e.g. 4829) — no letters, dashes, or underscores
         val sb = StringBuilder(length)
         repeat(length) {
-            sb.append(ROOM_CODE_ALPHABET[secureRandom.nextInt(ROOM_CODE_ALPHABET.length)])
+            sb.append(secureRandom.nextInt(10))
         }
         return sb.toString()
     }
 
     fun normalizeCode(raw: String): String =
-        raw.trim().uppercase().replace("-", "").replace(" ", "")
+        raw.filter(Char::isDigit).take(8)
 
-    fun formatRoomCode(code: String): String {
-        val norm = normalizeCode(code)
-        return if (norm.length == 6) "${norm.substring(0, 3)}-${norm.substring(3)}" else norm
-    }
+    fun formatRoomCode(code: String): String =
+        normalizeCode(code)
 
     fun encodeInviteUri(invite: RoomInvite): String {
         fun enc(v: String) = URLEncoder.encode(v, StandardCharsets.UTF_8.name())

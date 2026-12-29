@@ -86,7 +86,7 @@ fun ClientPlayerScreen(
         else -> "Syncing..."
     }
 
-    val formattedCode = SyncProtocol.formatRoomCode(state.roomCode.ifBlank { "------" })
+    val formattedCode = if (state.roomCode.isBlank()) "----" else SyncProtocol.formatRoomCode(state.roomCode)
 
     DiscoBackdrop(accentIntensity = 0.8f + state.amplitude * 0.5f) {
         Column(

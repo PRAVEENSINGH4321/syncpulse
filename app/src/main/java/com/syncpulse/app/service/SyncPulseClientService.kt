@@ -24,6 +24,7 @@ import com.syncpulse.app.SyncPulseApp
 import com.syncpulse.app.audio.player.AudioConstants
 import com.syncpulse.app.audio.player.SyncedPcmPlayer
 import com.syncpulse.app.callguard.CallGuardMonitor
+import com.syncpulse.app.network.sync.HotspotClientConnector
 import com.syncpulse.app.network.sync.ImaAdpcmCodec
 import com.syncpulse.app.network.sync.LocalHotspotManager
 import com.syncpulse.app.network.sync.RoomClientEngine
@@ -48,6 +49,7 @@ class SyncPulseClientService : Service() {
     private val discoveryExecutor = Executors.newSingleThreadExecutor()
 
     private lateinit var hotspotManager: LocalHotspotManager
+    private lateinit var hotspotConnector: HotspotClientConnector
     private lateinit var callGuard: CallGuardMonitor
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -57,6 +59,7 @@ class SyncPulseClientService : Service() {
     override fun onCreate() {
         super.onCreate()
         hotspotManager = LocalHotspotManager(this)
+        hotspotConnector = HotspotClientConnector(this)
         callGuard = CallGuardMonitor(this) { isInterrupted, reason ->
             handleClientCallStateChanged(isInterrupted, reason)
         }
@@ -88,21 +91,81 @@ class SyncPulseClientService : Service() {
         hotspotManager.acquireMulticastLock()
         teardownEngines(sendLeave = false)
 
+        val cleanCode = SyncProtocol.normalizeCode(invite.roomCode.ifBlank { invite.token })
+        val cleanToken = SyncProtocol.normalizeCode(invite.token.ifBlank { cleanCode })
+        val normalizedInvite = invite.copy(roomCode = cleanCode, token = cleanToken)
+
         app.updateClientState {
             it.copy(
                 connectionState = ClientConnectionState.CONNECTING,
-                hostIp = invite.hostIp,
-                udpPort = invite.udpPort,
-                tcpPort = invite.tcpPort,
-                sessionToken = SyncProtocol.normalizeCode(invite.token),
-                roomCode = SyncProtocol.normalizeCode(invite.roomCode),
-                hostName = invite.hostName,
+                hostIp = normalizedInvite.hostIp,
+                udpPort = normalizedInvite.udpPort,
+                tcpPort = normalizedInvite.tcpPort,
+                sessionToken = cleanToken,
+                roomCode = cleanCode,
+                hostName = normalizedInvite.hostName,
                 syncStatus = ClientSyncStatus.SYNCING,
                 errorMessage = null,
-                statusMessage = "Connecting to ${invite.hostIp}..."
+                lastInvite = normalizedInvite,
+                statusMessage = if (!normalizedInvite.ssid.isNullOrBlank()) {
+                    "Connecting to hotspot ${normalizedInvite.ssid}..."
+                } else {
+                    "Connecting to ${normalizedInvite.hostIp}..."
+                }
             )
         }
 
+        // Auto-connect to the host's LocalOnlyHotspot first when QR carries SSID/passphrase
+        val hotspotSsid = normalizedInvite.ssid?.trim().orEmpty()
+        if (hotspotSsid.isNotEmpty()) {
+            discoveryExecutor.execute {
+                hotspotConnector.connectToHotspot(
+                    ssid = hotspotSsid,
+                    passphrase = normalizedInvite.passphrase,
+                    onConnected = { network, gatewayIp ->
+                        val candidates = hotspotConnector.getCandidateHostIps(normalizedInvite.hostIp, network)
+                        val resolvedPrimary = gatewayIp?.takeIf { it.isNotBlank() } ?: normalizedInvite.hostIp
+                        app.updateClientState {
+                            it.copy(
+                                statusMessage = "Hotspot connected • Joining room $cleanCode..."
+                            )
+                        }
+                        startUdpJoin(
+                            invite = normalizedInvite.copy(hostIp = resolvedPrimary),
+                            network = network,
+                            alternateIps = candidates
+                        )
+                    },
+                    onFailed = { reason ->
+                        app.updateClientState {
+                            it.copy(
+                                connectionState = ClientConnectionState.ERROR,
+                                errorMessage = reason,
+                                statusMessage = "Hotspot connection needed",
+                                lastInvite = normalizedInvite
+                            )
+                        }
+                    }
+                )
+            }
+        } else {
+            discoveryExecutor.execute {
+                val (wifiNet, gatewayIp) = hotspotConnector.bindToCurrentWifiNetwork()
+                val candidates = hotspotConnector.getCandidateHostIps(normalizedInvite.hostIp, wifiNet)
+                if (!gatewayIp.isNullOrBlank() && normalizedInvite.hostIp.isBlank()) {
+                    startUdpJoin(normalizedInvite.copy(hostIp = gatewayIp), wifiNet, candidates)
+                } else {
+                    startUdpJoin(normalizedInvite, wifiNet, candidates)
+                }
+            }
+        }
+    }
+
+    private fun startUdpJoin(
+        invite: RoomInvite,
+        network: android.net.Network?,
+        alternateIps: List<String>
+    ) {
         val engine = RoomClientEngine(
             deviceId = app.deviceId,
             deviceName = app.deviceName,
@@ -188,13 +251,13 @@ class SyncPulseClientService : Service() {
             }
         )
         clientEngine = engine
-        engine.connect(invite)
+        engine.connect(invite, network = network, alternateIps = alternateIps)
     }
 
     fun discoverAndJoinByCode(roomCode: String) {
         val normalized = SyncProtocol.normalizeCode(roomCode)
-        if (normalized.isBlank()) {
-            app.updateClientState { it.copy(errorMessage = "Enter a room code first.") }
+        if (normalized.length != 4) {
+            app.updateClientState { it.copy(errorMessage = "Enter the 4-digit room code shown on the host phone.") }
             return
         }
         promoteForeground()
@@ -206,11 +269,14 @@ class SyncPulseClientService : Service() {
                 connectionState = ClientConnectionState.DISCOVERING,
                 roomCode = normalized,
                 errorMessage = null,
-                statusMessage = "Searching local Wi-Fi / Hotspot for ${SyncProtocol.formatRoomCode(normalized)}..."
+                statusMessage = "Searching local Wi-Fi / Hotspot for room $normalized..."
             )
         }
 
         discoveryExecutor.execute {
+            val (wifiNet, gatewayIp) = hotspotConnector.bindToCurrentWifiNetwork()
+            val directIps = hotspotConnector.getCandidateHostIps(gatewayIp, wifiNet)
+
             val probe = RoomClientEngine(
                 deviceId = app.deviceId,
                 deviceName = app.deviceName,
@@ -224,15 +290,17 @@ class SyncPulseClientService : Service() {
             val found = probe.discoverByRoomCode(
                 roomCode = normalized,
                 broadcastAddresses = hotspotManager.getBroadcastAddresses(),
-                timeoutMs = 3000
+                directHostIps = directIps,
+                network = wifiNet,
+                timeoutMs = 3500
             )
             if (found != null) {
-                joinWithInvite(found)
+                startUdpJoin(found, wifiNet, directIps)
             } else {
                 app.updateClientState {
                     it.copy(
                         connectionState = ClientConnectionState.ERROR,
-                        errorMessage = "Room ${SyncProtocol.formatRoomCode(normalized)} not found via broadcast. Enter Host IP manually or scan the QR code.",
+                        errorMessage = "Room $normalized not found. First connect to the host's hotspot/Wi-Fi (or scan the QR code to connect automatically).",
                         statusMessage = "Room not found"
                     )
                 }
@@ -261,6 +329,7 @@ class SyncPulseClientService : Service() {
 
     fun leaveRoom() {
         teardownEngines(sendLeave = true)
+        hotspotConnector.disconnect()
         hotspotManager.releaseMulticastLock()
         releaseWakeLock()
         app.updateClientState {

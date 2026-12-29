@@ -111,7 +111,7 @@ fun HostRoomScreen(
     val context = LocalContext.current
     var showQrSheet by remember { mutableStateOf(false) }
 
-    val formattedCode = SyncProtocol.formatRoomCode(state.roomCode.ifBlank { "------" })
+    val formattedCode = if (state.roomCode.isBlank()) "----" else SyncProtocol.formatRoomCode(state.roomCode)
 
     DiscoBackdrop(accentIntensity = 0.85f + state.amplitude * 0.45f) {
         Column(
@@ -147,11 +147,17 @@ fun HostRoomScreen(
                     text = "ROOM $formattedCode",
                     accentColor = LaserCyan,
                     leadingDot = true,
-                    onClick = { showQrSheet = true }
+                    onClick = {
+                        onRefreshIp()
+                        showQrSheet = true
+                    }
                 )
 
                 IconButton(
-                    onClick = { showQrSheet = true },
+                    onClick = {
+                        onRefreshIp()
+                        showQrSheet = true
+                    },
                     modifier = Modifier
                         .size(42.dp)
                         .clip(CircleShape)
@@ -307,6 +313,12 @@ fun HostRoomScreen(
                         text = "Hotspot: ${state.hotspotSsid}  •  Pass: ${state.hotspotPassphrase.orEmpty()}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextPrimary
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Android auto-generates the Wi-Fi name/password. QR scan connects friends automatically—no typing needed.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
                     )
                 } else if (!state.hotspotError.isNullOrBlank()) {
                     Spacer(modifier = Modifier.height(8.dp))
@@ -572,7 +584,7 @@ fun HostRoomScreen(
                     color = TextPrimary
                 )
                 Text(
-                    text = "No internet needed. Connect to the same Hotspot or Wi-Fi and scan.",
+                    text = "Scan QR to auto-connect to the hotspot and join with zero manual typing.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
@@ -611,15 +623,43 @@ fun HostRoomScreen(
                         modifier = Modifier.fillMaxWidth(),
                         contentPadding = PaddingValues(12.dp)
                     ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Hotspot Wi-Fi: ${state.hotspotSsid}",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = TextPrimary
+                                )
+                                Text(
+                                    text = "Password: ${state.hotspotPassphrase.orEmpty()}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = LaserCyan
+                                )
+                            }
+                            val hotspotPass = state.hotspotPassphrase
+                            if (!hotspotPass.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        copyText(context, "Hotspot Password", hotspotPass)
+                                        Toast.makeText(context, "Copied hotspot password", Toast.LENGTH_SHORT).show()
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, LaserCyan.copy(alpha = 0.5f))
+                                ) {
+                                    Text("Copy", color = LaserCyan)
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Hotspot Wi-Fi: ${state.hotspotSsid}",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = TextPrimary
-                        )
-                        Text(
-                            text = "Password: ${state.hotspotPassphrase.orEmpty()}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = LaserCyan
+                            text = "Note: Android restricts renaming Local Hotspot. Your 4-digit SyncPulse room code above is digits only.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
                         )
                     }
                 }

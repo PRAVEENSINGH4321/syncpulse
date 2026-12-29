@@ -135,9 +135,10 @@ class LocalHotspotManager(private val context: Context) {
 
     /**
      * Finds the best local IPv4 address for hosting or discovering offline rooms.
-     * Prioritizes AP/hotspot interfaces (`ap*`, `swlan*`, `wlan*`) and private RFC1918 addresses.
+     * Prioritizes AP/hotspot interfaces (`ap*`, `swlan*`, `softap*`, `wlan*`) and private RFC1918
+     * addresses while ignoring cellular/mobile-data interfaces (`rmnet*`, `ccmni*`, `pdp*`).
      */
-    fun findBestLocalIpv4(): String {
+    fun findBestLocalIpv4(preferApOnly: Boolean = false): String {
         val candidates = mutableListOf<Pair<Int, String>>()
         try {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "192.168.43.1"
@@ -145,16 +146,26 @@ class LocalHotspotManager(private val context: Context) {
                 val iface = interfaces.nextElement()
                 if (!iface.isUp || iface.isLoopback) continue
                 val name = iface.name.lowercase()
+                if (name.startsWith("rmnet") || name.startsWith("ccmni") ||
+                    name.startsWith("pdp") || name.startsWith("tun") ||
+                    name.startsWith("ppp") || name.startsWith("v4-")
+                ) {
+                    continue
+                }
+                val isApInterface = name.startsWith("ap") || name.startsWith("swlan") ||
+                    name.startsWith("softap") || name.startsWith("wlan1") || name.startsWith("wlan2")
+                if (preferApOnly && !isApInterface) continue
+
                 val addrs = iface.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
                         val ip = addr.hostAddress ?: continue
                         val score = when {
-                            name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("softap") -> 100
+                            isApInterface -> 100
                             ip.startsWith("192.168.43.") || ip.startsWith("192.168.49.") -> 95
                             name.startsWith("wlan") -> 80
-                            ip.startsWith("192.168.") -> 60
+                            ip.startsWith("192.168.") -> 65
                             ip.startsWith("10.") -> 55
                             addr.isSiteLocalAddress -> 40
                             else -> 10
@@ -166,7 +177,7 @@ class LocalHotspotManager(private val context: Context) {
         } catch (_: Exception) {
             // Fall through to default
         }
-        return candidates.maxByOrNull { it.first }?.second ?: "127.0.0.1"
+        return candidates.maxByOrNull { it.first }?.second ?: if (preferApOnly) "" else "127.0.0.1"
     }
 
     /**

@@ -1,5 +1,6 @@
 package com.syncpulse.app.network.sync
 
+import android.net.Network
 import android.os.SystemClock
 import com.syncpulse.app.ClientSyncStatus
 import com.syncpulse.app.RoomInvite
@@ -42,6 +43,7 @@ class RoomClientEngine(
 
     private var socket: DatagramSocket? = null
     private var hostAddress: InetAddress? = null
+    private var activeNetwork: Network? = null
     private var hostUdpPort: Int = SyncProtocol.DEFAULT_UDP_PORT
     private var hostTcpPort: Int = SyncProtocol.DEFAULT_TCP_PORT
     private var sessionToken: String = ""
@@ -66,11 +68,23 @@ class RoomClientEngine(
     fun discoverByRoomCode(
         roomCode: String,
         broadcastAddresses: List<InetAddress>,
+        directHostIps: List<String> = emptyList(),
+        network: Network? = null,
         discoveryPort: Int = SyncProtocol.DEFAULT_DISCOVERY_PORT,
-        timeoutMs: Int = 2500
+        timeoutMs: Int = 3500
     ): RoomInvite? {
         val normalized = SyncProtocol.normalizeCode(roomCode)
         if (normalized.isBlank()) return null
+
+        val targets = linkedSetOf<InetAddress>()
+        for (ip in directHostIps) {
+            if (ip.isBlank() || ip == "127.0.0.1" || ip == "0.0.0.0") continue
+            try {
+                targets.add(InetAddress.getByName(ip))
+            } catch (_: Exception) {
+            }
+        }
+        targets.addAll(broadcastAddresses)
 
         var probeSocket: DatagramSocket? = null
         return try {
@@ -78,14 +92,20 @@ class RoomClientEngine(
                 broadcast = true
                 soTimeout = 350
             }
+            if (network != null) {
+                try {
+                    network.bindSocket(probeSocket)
+                } catch (_: Exception) {
+                }
+            }
             val reqBytes = SyncProtocol.encode(SyncProtocol.Packet.DiscoverReq(normalized))
             val deadline = SystemClock.elapsedRealtime() + timeoutMs
             val recvBuf = ByteArray(512)
 
             while (SystemClock.elapsedRealtime() < deadline) {
-                for (bcast in broadcastAddresses) {
+                for (target in targets) {
                     try {
-                        probeSocket.send(DatagramPacket(reqBytes, reqBytes.size, bcast, discoveryPort))
+                        probeSocket.send(DatagramPacket(reqBytes, reqBytes.size, target, discoveryPort))
                     } catch (_: Exception) {
                     }
                 }
@@ -120,7 +140,7 @@ class RoomClientEngine(
         }
     }
 
-    fun connect(invite: RoomInvite) {
+    fun connect(invite: RoomInvite, network: Network? = null, alternateIps: List<String> = emptyList()) {
         disconnect(sendLeave = false)
         if (!running.compareAndSet(false, true)) return
         if (executor.isShutdown) {
@@ -134,12 +154,34 @@ class RoomClientEngine(
         lostAudioPackets = 0L
         hostUdpPort = invite.udpPort
         hostTcpPort = invite.tcpPort
+        activeNetwork = network
         sessionToken = SyncProtocol.normalizeCode(invite.token)
+
+        val candidateIps = linkedSetOf<String>()
+        if (invite.hostIp.isNotBlank() && invite.hostIp != "127.0.0.1" && invite.hostIp != "0.0.0.0") {
+            candidateIps.add(invite.hostIp)
+        }
+        alternateIps.forEach { ip ->
+            if (ip.isNotBlank() && ip != "127.0.0.1" && ip != "0.0.0.0") {
+                candidateIps.add(ip)
+            }
+        }
 
         executor.execute {
             try {
-                val addr = InetAddress.getByName(invite.hostIp)
-                hostAddress = addr
+                val candidates = candidateIps.mapNotNull { ip ->
+                    try {
+                        InetAddress.getByName(ip)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                if (candidates.isEmpty()) {
+                    onJoinFailed("Host IP not found. Connect to the host's hotspot/Wi-Fi first.")
+                    disconnect(sendLeave = false)
+                    return@execute
+                }
+                hostAddress = candidates.first()
 
                 val udp = DatagramSocket().apply {
                     receiveBufferSize = 256 * 1024
@@ -150,27 +192,37 @@ class RoomClientEngine(
                     } catch (_: Exception) {
                     }
                 }
+                if (network != null) {
+                    try {
+                        network.bindSocket(udp)
+                    } catch (_: Exception) {
+                    }
+                }
                 socket = udp
                 lastPacketReceivedMs = SystemClock.elapsedRealtime()
 
                 // Start receiver before sending JOIN_REQ so ACK is never missed
                 executor.execute { receiveLoop(udp) }
 
-                // Retry JOIN_REQ up to 5 times over 2.5 seconds
+                // Retry JOIN_REQ across all candidate IPs (invite IP + hotspot gateway IP)
                 val joinReq = SyncProtocol.Packet.JoinReq(
                     token = sessionToken,
                     deviceId = deviceId,
                     deviceName = deviceName
                 )
-                repeat(5) { attempt ->
+                repeat(6) { attempt ->
                     if (!running.get() || ackReceived.get()) return@repeat
-                    sendUdp(udp, addr, hostUdpPort, joinReq)
+                    for (addr in candidates) {
+                        if (!running.get() || ackReceived.get()) break
+                        sendUdp(udp, addr, hostUdpPort, joinReq)
+                    }
                     Thread.sleep(if (attempt == 0) 350 else 500)
                 }
 
-                if (!ackReceived.get()) {
+                val connectedAddr = hostAddress
+                if (!ackReceived.get() || connectedAddr == null) {
                     if (running.get()) {
-                        onJoinFailed("Host did not respond at ${invite.hostIp}:$hostUdpPort. Check hotspot/Wi-Fi and room code.")
+                        onJoinFailed("Could not reach host at ${candidateIps.joinToString(" / ")}:$hostUdpPort. Make sure you are on the host's hotspot/Wi-Fi and the 4-digit code matches.")
                     }
                     disconnect(sendLeave = false)
                     return@execute
@@ -179,12 +231,12 @@ class RoomClientEngine(
                 // Rapid NTP burst for immediate <10 ms clock lock
                 repeat(8) {
                     if (!running.get()) return@repeat
-                    sendNtpPing(udp, addr)
+                    sendNtpPing(udp, connectedAddr)
                     Thread.sleep(80)
                 }
 
                 // Steady clock sync & status reporting loop
-                executor.execute { heartbeatLoop(udp, addr) }
+                executor.execute { heartbeatLoop(udp, connectedAddr) }
             } catch (e: Exception) {
                 if (running.get()) {
                     onJoinFailed(e.message ?: "Failed to connect to host")
@@ -248,6 +300,7 @@ class RoomClientEngine(
         }
         socket = null
         hostAddress = null
+        activeNetwork = null
         executor.shutdownNow()
     }
 
@@ -264,6 +317,7 @@ class RoomClientEngine(
                 when (packet) {
                     is SyncProtocol.Packet.JoinAck -> {
                         if (packet.accepted) {
+                            hostAddress = dgram.address
                             if (ackReceived.compareAndSet(false, true)) {
                                 onConnected(packet, dgram.address)
                             }
@@ -349,6 +403,12 @@ class RoomClientEngine(
     private fun sendTcpControl(addr: InetAddress, port: Int, packet: SyncProtocol.Packet) {
         try {
             Socket().use { tcp ->
+                activeNetwork?.let { net ->
+                    try {
+                        net.bindSocket(tcp)
+                    } catch (_: Exception) {
+                    }
+                }
                 tcp.connect(InetSocketAddress(addr, port), 1500)
                 tcp.soTimeout = 1500
                 val bytes = SyncProtocol.encode(packet)
