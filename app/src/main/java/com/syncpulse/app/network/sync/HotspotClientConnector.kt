@@ -39,7 +39,7 @@ class HotspotClientConnector(context: Context) {
     fun connectToHotspot(
         ssid: String,
         passphrase: String?,
-        timeoutMs: Int = 20_000,
+        timeoutMs: Int = 35_000,
         onConnected: (network: Network?, gatewayIp: String?) -> Unit,
         onFailed: (reason: String) -> Unit
     ) {
@@ -97,6 +97,66 @@ class HotspotClientConnector(context: Context) {
         list.add("192.168.43.1")
         list.add("192.168.49.1")
         return list.toList()
+    }
+
+    /**
+     * Waits briefly after onAvailable(network) for DHCP/routes to populate on Samsung/Xiaomi/Pixel.
+     */
+    fun waitForGatewayIpv4(network: Network?, maxWaitMs: Long = 1800L): String? {
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            val gw = getGatewayIpv4(network)
+            if (!gw.isNullOrBlank()) return gw
+            try {
+                Thread.sleep(200)
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
+        return getGatewayIpv4(network)
+    }
+
+    /**
+     * Computes IPv4 broadcast address from the bound Wi-Fi network's LinkProperties
+     * (handles randomized Android 11+ LocalOnlyHotspot subnets like 192.168.187.0/24).
+     */
+    fun getBroadcastAddresses(network: Network?): List<InetAddress> {
+        val ips = linkedSetOf<String>()
+        ips.add("255.255.255.255")
+        if (network != null) {
+            try {
+                val lp = connectivityManager.getLinkProperties(network)
+                lp?.linkAddresses?.forEach { linkAddr ->
+                    val addr = linkAddr.address
+                    val prefix = linkAddr.prefixLength
+                    if (addr is Inet4Address && prefix in 8..30) {
+                        val raw = addr.address
+                        val ipInt = ((raw[0].toInt() and 0xFF) shl 24) or
+                            ((raw[1].toInt() and 0xFF) shl 16) or
+                            ((raw[2].toInt() and 0xFF) shl 8) or
+                            (raw[3].toInt() and 0xFF)
+                        val mask = -1 shl (32 - prefix)
+                        val bcast = ipInt or mask.inv()
+                        val bBytes = byteArrayOf(
+                            ((bcast ushr 24) and 0xFF).toByte(),
+                            ((bcast ushr 16) and 0xFF).toByte(),
+                            ((bcast ushr 8) and 0xFF).toByte(),
+                            (bcast and 0xFF).toByte()
+                        )
+                        InetAddress.getByAddress(bBytes).hostAddress?.let(ips::add)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        ips.add("192.168.43.255")
+        return ips.mapNotNull { ip ->
+            try {
+                InetAddress.getByName(ip)
+            } catch (_: Exception) {
+                null
+            }
+        }
     }
 
     fun getGatewayIpv4(network: Network?): String? {

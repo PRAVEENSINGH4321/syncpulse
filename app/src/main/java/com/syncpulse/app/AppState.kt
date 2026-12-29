@@ -131,7 +131,8 @@ data class ClientUiState(
     val amplitude: Float = 0f,
     val statusMessage: String = "Not connected",
     val errorMessage: String? = null,
-    val lastInvite: RoomInvite? = null
+    val lastInvite: RoomInvite? = null,
+    val joinStep: Int = 0 // 0=idle, 1=checking Wi-Fi, 2=joining hotspot, 3=syncing room
 )
 
 data class PermissionStatusSnapshot(

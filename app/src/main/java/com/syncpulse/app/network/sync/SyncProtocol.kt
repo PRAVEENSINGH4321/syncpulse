@@ -49,6 +49,7 @@ object SyncProtocol {
     const val CLIENT_FLAG_CALL_MUTED = 1 shl 2
 
     private val secureRandom = SecureRandom()
+
     fun generateRoomCode(length: Int = 4): String {
         // Plain numeric digits only (e.g. 4829) — no letters, dashes, or underscores
         val sb = StringBuilder(length)
@@ -73,7 +74,8 @@ object SyncProtocol {
         sb.append("&tok=").append(enc(normalizeCode(invite.token)))
         sb.append("&room=").append(enc(normalizeCode(invite.roomCode)))
         if (invite.hostName.isNotBlank()) {
-            sb.append("&name=").append(enc(invite.hostName.take(32)))
+            // Keep QR payload compact for faster outdoor/screen-to-screen scanning
+            sb.append("&name=").append(enc(invite.hostName.take(18)))
         }
         if (!invite.ssid.isNullOrBlank()) {
             sb.append("&ssid=").append(enc(invite.ssid))

@@ -1,8 +1,10 @@
 package com.syncpulse.app.ui.screens
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -55,6 +57,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -563,7 +567,34 @@ fun HostRoomScreen(
     if (showQrSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val inviteUri = remember(state.invite) { SyncProtocol.encodeInviteUri(state.invite) }
-        val qrBitmap = remember(inviteUri) { QrCodeUtils.generateQrBitmap(inviteUri, sizePx = 560) }
+        val qrBitmap = remember(inviteUri) { QrCodeUtils.generateQrBitmap(inviteUri, sizePx = 640) }
+
+        // Temporarily boost screen brightness so client cameras lock onto the QR instantly
+        DisposableEffect(Unit) {
+            val activity = context.findActivity()
+            val window = activity?.window
+            val lp = window?.attributes
+            val originalBrightness = lp?.screenBrightness ?: -1f
+            if (window != null && lp != null) {
+                lp.screenBrightness = 0.95f
+                window.attributes = lp
+            }
+            onDispose {
+                if (window != null) {
+                    val restore = window.attributes
+                    restore.screenBrightness = originalBrightness
+                    window.attributes = restore
+                }
+            }
+        }
+
+        // Refresh IP whenever QR sheet opens and if still loopback
+        LaunchedEffect(state.hostIp) {
+            if (state.hostIp.isBlank() || state.hostIp == "127.0.0.1") {
+                kotlinx.coroutines.delay(400)
+                onRefreshIp()
+            }
+        }
 
         ModalBottomSheet(
             onDismissRequest = { showQrSheet = false },
@@ -591,12 +622,12 @@ fun HostRoomScreen(
 
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(0.72f)
+                        .fillMaxWidth(0.76f)
                         .aspectRatio(1f)
                         .clip(RoundedCornerShape(22.dp))
-                        .background(TextPrimary)
-                        .border(2.dp, LaserCyan.copy(alpha = 0.65f), RoundedCornerShape(22.dp))
-                        .padding(10.dp),
+                        .background(Color.White)
+                        .border(2.dp, LaserCyan.copy(alpha = 0.7f), RoundedCornerShape(22.dp))
+                        .padding(8.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
@@ -843,4 +874,10 @@ private fun AlertBanner(
 private fun copyText(context: Context, label: String, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

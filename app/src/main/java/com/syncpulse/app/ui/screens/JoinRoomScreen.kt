@@ -1,22 +1,33 @@
 package com.syncpulse.app.ui.screens
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Size
+import android.view.MotionEvent
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -43,7 +54,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Dialpad
+import androidx.compose.material.icons.rounded.FlashOff
+import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
@@ -54,7 +68,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -70,8 +83,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -96,20 +112,26 @@ import com.syncpulse.app.ui.theme.ObsidianBlack
 import com.syncpulse.app.ui.theme.TextPrimary
 import com.syncpulse.app.ui.theme.TextSecondary
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 @Composable
 fun JoinRoomScreen(
     clientState: ClientUiState,
     onBack: () -> Unit,
     onJoinInvite: (RoomInvite) -> Unit,
-    onDiscoverByCode: (String) -> Unit
+    onDiscoverByCode: (String) -> Unit,
+    onCancelJoin: () -> Unit
 ) {
     val context = LocalContext.current
-    var selectedTab by remember { mutableIntStateOf(0) } // 0 = QR Scan, 1 = Manual Code / IP
+    val haptics = LocalHapticFeedback.current
+    var selectedTab by remember { mutableIntStateOf(0) } // 0 = QR Scan, 1 = 4-Digit Code / IP
     var hasCameraPermission by remember {
         mutableStateOf(PermissionHelper.hasPermission(context, Manifest.permission.CAMERA))
     }
+    var torchEnabled by remember { mutableStateOf(false) }
+    var hasTorch by remember { mutableStateOf(false) }
 
     var roomCodeInput by remember { mutableStateOf("") }
     var hostIpInput by remember { mutableStateOf("") }
@@ -147,7 +169,10 @@ fun JoinRoomScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
-                    onClick = onBack,
+                    onClick = {
+                        if (isBusy) onCancelJoin()
+                        onBack()
+                    },
                     modifier = Modifier
                         .size(42.dp)
                         .clip(CircleShape)
@@ -168,7 +193,7 @@ fun JoinRoomScreen(
                         color = TextPrimary
                     )
                     Text(
-                        text = "Scan host QR or enter room code offline",
+                        text = "Scan host QR or enter the 4-digit room code",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
@@ -196,48 +221,78 @@ fun JoinRoomScreen(
                     }
                 )
                 JoinTabButton(
-                    label = "Room Code / IP",
+                    label = "4-Digit Code",
                     icon = Icons.Rounded.Dialpad,
                     selected = selectedTab == 1,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         scannedError = null
+                        torchEnabled = false
                         selectedTab = 1
                     }
                 )
             }
 
+            // Sleek 3-step live join progress card with Cancel button
             if (isBusy) {
                 GlassCard(
                     modifier = Modifier.fillMaxWidth(),
-                    borderColor = LaserCyan.copy(alpha = 0.55f)
+                    borderColor = LaserCyan.copy(alpha = 0.6f)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(
-                            color = LaserCyan,
-                            strokeWidth = 3.dp,
-                            modifier = Modifier.size(24.dp)
-                        )
-                        Spacer(modifier = Modifier.width(14.dp))
-                        Column {
-                            Text(
-                                text = clientState.statusMessage,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = TextPrimary
-                            )
-                            Text(
-                                text = "Synchronizing over local UDP...",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = TextSecondary
-                            )
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                CircularProgressIndicator(
+                                    color = LaserCyan,
+                                    strokeWidth = 3.dp,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Text(
+                                    text = clientState.statusMessage,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TextPrimary
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            StepPill("1. Wi-Fi", active = clientState.joinStep == 1, done = clientState.joinStep > 1)
+                            StepPill("2. Hotspot", active = clientState.joinStep == 2, done = clientState.joinStep > 2)
+                            StepPill("3. Sync", active = clientState.joinStep >= 3, done = false)
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                scannedError = null
+                                onCancelJoin()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, TextSecondary.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Cancel", color = TextPrimary)
                         }
                     }
                 }
             }
 
+            // Error + instant recovery card
             val displayError = scannedError ?: clientState.errorMessage
             if (displayError != null && !isBusy) {
                 val failedInvite = clientState.lastInvite
+                val failedSsid = failedInvite?.ssid
+                val failedPass = failedInvite?.passphrase
                 GlassCard(
                     modifier = Modifier.fillMaxWidth(),
                     borderColor = DangerRose.copy(alpha = 0.55f),
@@ -250,7 +305,7 @@ fun JoinRoomScreen(
                             Spacer(modifier = Modifier.width(10.dp))
                             Text(displayError, style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
                         }
-                        if (failedInvite != null && !failedInvite.ssid.isNullOrBlank()) {
+                        if (!failedSsid.isNullOrBlank()) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -259,13 +314,13 @@ fun JoinRoomScreen(
                                     .padding(10.dp)
                             ) {
                                 Text(
-                                    text = "Hotspot: ${failedInvite.ssid}",
+                                    text = "Hotspot: $failedSsid",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = TextPrimary
                                 )
-                                if (!failedInvite.passphrase.isNullOrBlank()) {
+                                if (!failedPass.isNullOrBlank()) {
                                     Text(
-                                        text = "Password: ${failedInvite.passphrase}",
+                                        text = "Password: $failedPass",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = LaserCyan
                                     )
@@ -288,7 +343,6 @@ fun JoinRoomScreen(
                             ) {
                                 Text("Wi-Fi Settings", color = TextPrimary)
                             }
-                            val failedPass = failedInvite?.passphrase
                             if (!failedPass.isNullOrBlank()) {
                                 OutlinedButton(
                                     onClick = {
@@ -336,23 +390,73 @@ fun JoinRoomScreen(
                         ) {
                             OfflineQrScannerPreview(
                                 enabled = !isBusy,
+                                torchEnabled = torchEnabled && !isBusy,
+                                onTorchAvailabilityChanged = { hasTorch = it },
                                 onQrText = { raw ->
                                     val invite = SyncProtocol.parseInviteUri(raw)
                                     if (invite != null) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                         scannedError = null
+                                        torchEnabled = false
                                         roomCodeInput = invite.roomCode
                                         hostIpInput = invite.hostIp
                                         onJoinInvite(invite)
+                                        true
                                     } else {
-                                        scannedError = "Not a SyncPulse QR code. Point at the host's Share QR screen."
+                                        scannedError = "Not a SyncPulse QR — point at the host's Share QR code."
+                                        false
                                     }
                                 }
                             )
-                            QrReticleOverlay(modifier = Modifier.fillMaxSize())
+                            QrReticleOverlay(
+                                animateScanLine = !isBusy,
+                                modifier = Modifier.fillMaxSize()
+                            )
+
+                            if (isBusy) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(ObsidianBlack.copy(alpha = 0.65f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = LaserCyan,
+                                            modifier = Modifier.size(44.dp)
+                                        )
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Text(
+                                            text = "QR Scanned",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = TextPrimary
+                                        )
+                                    }
+                                }
+                            } else if (hasTorch) {
+                                IconButton(
+                                    onClick = { torchEnabled = !torchEnabled },
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(10.dp)
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(ObsidianBlack.copy(alpha = 0.65f))
+                                        .border(1.dp, LaserCyan.copy(alpha = 0.45f), CircleShape)
+                                ) {
+                                    Icon(
+                                        imageVector = if (torchEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
+                                        contentDescription = "Toggle flash",
+                                        tint = if (torchEnabled) LaserCyan else TextPrimary
+                                    )
+                                }
+                            }
                         }
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = "Offline ZXing scanner • Scanning a host QR automatically asks to join its Hotspot Wi-Fi.",
+                            text = "Tap the preview to focus. If already on the host's hotspot, joining is instant—otherwise tap 'Connect' when prompted.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextSecondary
                         )
@@ -378,7 +482,7 @@ fun JoinRoomScreen(
                                 color = TextPrimary
                             )
                             Text(
-                                text = "Grant camera access to scan the host QR code offline, or switch to Room Code / IP.",
+                                text = "Grant camera access to scan the host QR code offline, or switch to 4-Digit Code.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = TextSecondary
                             )
@@ -393,19 +497,19 @@ fun JoinRoomScreen(
                     }
                 }
             } else {
-                // Manual Room Code / IP entry
+                // Manual 4-digit room code / IP entry
                 GlassCard(
                     modifier = Modifier.fillMaxWidth(),
                     contentPadding = PaddingValues(18.dp)
                 ) {
                     Text(
-                        text = "Enter Room Code",
+                        text = "Enter 4-Digit Room Code",
                         style = MaterialTheme.typography.titleMedium,
                         color = TextPrimary
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Leave Host IP blank to auto-discover over the local Wi-Fi / Hotspot subnet.",
+                        text = "Connect to the host's hotspot/Wi-Fi first, then enter the 4-digit code. Leave Host IP blank to auto-find the host.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
@@ -520,6 +624,40 @@ fun JoinRoomScreen(
 }
 
 @Composable
+private fun StepPill(label: String, active: Boolean, done: Boolean) {
+    val color = when {
+        done -> LaserCyan
+        active -> DiscoMagenta
+        else -> TextSecondary.copy(alpha = 0.5f)
+    }
+    Row(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(color.copy(alpha = 0.14f))
+            .border(1.dp, color.copy(alpha = 0.55f), CircleShape)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (done) {
+            Icon(
+                imageVector = Icons.Rounded.CheckCircle,
+                contentDescription = null,
+                tint = color,
+                modifier = Modifier.size(12.dp)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                color = if (active || done) TextPrimary else TextSecondary,
+                fontWeight = if (active || done) FontWeight.Bold else FontWeight.Medium
+            )
+        )
+    }
+}
+
+@Composable
 private fun JoinTabButton(
     label: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -555,10 +693,13 @@ private fun JoinTabButton(
     }
 }
 
+@SuppressLint("ClickableViewAccessibility")
 @Composable
 private fun OfflineQrScannerPreview(
     enabled: Boolean,
-    onQrText: (String) -> Unit
+    torchEnabled: Boolean,
+    onTorchAvailabilityChanged: (Boolean) -> Unit,
+    onQrText: (String) -> Boolean
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -569,9 +710,19 @@ private fun OfflineQrScannerPreview(
     }
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     val scanLock = remember { AtomicBoolean(false) }
+    val invalidCooldownUntilMs = remember { AtomicLong(0L) }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
 
     LaunchedEffect(enabled) {
         if (enabled) scanLock.set(false)
+    }
+
+    LaunchedEffect(torchEnabled, boundCamera) {
+        boundCamera?.let { cam ->
+            if (cam.cameraInfo.hasFlashUnit()) {
+                cam.cameraControl.enableTorch(torchEnabled)
+            }
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -598,11 +749,17 @@ private fun OfflineQrScannerPreview(
 
                 analysis.setAnalyzer(analyzerExecutor) { imageProxy ->
                     try {
-                        if (enabled && !scanLock.get()) {
+                        val now = SystemClock.elapsedRealtime()
+                        if (enabled && !scanLock.get() && now >= invalidCooldownUntilMs.get()) {
                             val text = QrCodeUtils.decodeQrFromImage(imageProxy)
                             if (!text.isNullOrBlank() && scanLock.compareAndSet(false, true)) {
                                 ContextCompat.getMainExecutor(context).execute {
-                                    onQrText(text)
+                                    val accepted = onQrText(text)
+                                    if (!accepted) {
+                                        // Never freeze on accidental/non-SyncPulse QR codes
+                                        invalidCooldownUntilMs.set(SystemClock.elapsedRealtime() + 1400L)
+                                        scanLock.set(false)
+                                    }
                                 }
                             }
                         }
@@ -612,18 +769,40 @@ private fun OfflineQrScannerPreview(
                 }
 
                 cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(
+                val camera = cameraProvider.bindToLifecycle(
                     lifecycleOwner,
                     CameraSelector.DEFAULT_BACK_CAMERA,
                     preview,
                     analysis
                 )
+                boundCamera = camera
+                onTorchAvailabilityChanged(camera.cameraInfo.hasFlashUnit())
+
+                // Enable tap-to-focus for bright screens / low-light outdoor scans
+                previewView.setOnTouchListener { _, event ->
+                    if (event.action == MotionEvent.ACTION_UP) {
+                        val factory = previewView.meteringPointFactory
+                        val point = factory.createPoint(event.x, event.y)
+                        val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                            .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                            .build()
+                        try {
+                            camera.cameraControl.startFocusAndMetering(action)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    true
+                }
             } catch (_: Exception) {
             }
         }
         cameraProviderFuture.addListener(listener, ContextCompat.getMainExecutor(context))
 
         onDispose {
+            try {
+                boundCamera?.cameraControl?.enableTorch(false)
+            } catch (_: Exception) {
+            }
             try {
                 cameraProviderFuture.get().unbindAll()
             } catch (_: Exception) {
@@ -639,16 +818,46 @@ private fun OfflineQrScannerPreview(
 }
 
 @Composable
-private fun QrReticleOverlay(modifier: Modifier = Modifier) {
+private fun QrReticleOverlay(
+    animateScanLine: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val transition = rememberInfiniteTransition(label = "qr_scan_line")
+    val lineProgress by transition.animateFloat(
+        initialValue = 0.08f,
+        targetValue = 0.92f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1900, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "qr_line_y"
+    )
+
     Canvas(modifier = modifier) {
         val minDim = size.minDimension
-        val boxSize = minDim * 0.62f
+        val boxSize = minDim * 0.64f
         val left = (size.width - boxSize) / 2f
         val top = (size.height - boxSize) / 2f
         val right = left + boxSize
         val bottom = top + boxSize
         val corner = boxSize * 0.16f
         val stroke = 4.dp.toPx()
+
+        // Subtle animated laser cyan scan line
+        if (animateScanLine) {
+            val y = top + boxSize * lineProgress
+            drawLine(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(Color.Transparent, LaserCyan.copy(alpha = 0.9f), Color.Transparent),
+                    startX = left + 8.dp.toPx(),
+                    endX = right - 8.dp.toPx()
+                ),
+                start = Offset(left + 8.dp.toPx(), y),
+                end = Offset(right - 8.dp.toPx(), y),
+                strokeWidth = 2.5.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+        }
 
         // Top-left
         drawLine(LaserCyan, Offset(left, top + corner), Offset(left, top), stroke, StrokeCap.Round)

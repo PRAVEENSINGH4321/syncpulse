@@ -210,13 +210,13 @@ class RoomClientEngine(
                     deviceId = deviceId,
                     deviceName = deviceName
                 )
-                repeat(6) { attempt ->
+                repeat(8) { attempt ->
                     if (!running.get() || ackReceived.get()) return@repeat
                     for (addr in candidates) {
                         if (!running.get() || ackReceived.get()) break
                         sendUdp(udp, addr, hostUdpPort, joinReq)
                     }
-                    Thread.sleep(if (attempt == 0) 350 else 500)
+                    Thread.sleep(if (attempt == 0) 300 else 450)
                 }
 
                 val connectedAddr = hostAddress

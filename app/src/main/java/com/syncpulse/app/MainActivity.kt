@@ -255,6 +255,9 @@ class MainActivity : ComponentActivity() {
                                     SyncPulseClientService.startService(this@MainActivity)
                                     bindClientService()
                                 }
+                            },
+                            onCancelJoin = {
+                                clientService?.cancelConnection()
                             }
                         )
                     }
