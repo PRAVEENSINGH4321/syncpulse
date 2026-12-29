@@ -79,7 +79,6 @@ class LocalQueuePlayer(
         ): AudioSink {
             return DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(false) // Guarantee PCM-16 output into TeeAudioProcessor
-                .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParameters)
                 .setAudioProcessors(arrayOf(TeeAudioProcessor(bufferSink)))
                 .build()
         }
