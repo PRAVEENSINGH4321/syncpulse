@@ -48,6 +48,7 @@ object SyncProtocol {
     const val CLIENT_FLAG_TIGHTLY_LOCKED = 1 shl 1
     const val CLIENT_FLAG_CALL_MUTED = 1 shl 2
 
+    private val secureRandom = SecureRandom()
     fun generateRoomCode(length: Int = 4): String {
         // Plain numeric digits only (e.g. 4829) — no letters, dashes, or underscores
         val sb = StringBuilder(length)
