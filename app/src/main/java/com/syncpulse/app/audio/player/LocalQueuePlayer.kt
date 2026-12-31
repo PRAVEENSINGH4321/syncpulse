@@ -203,6 +203,35 @@ class LocalQueuePlayer(
         }
     }
 
+    fun seekTo(positionMs: Long) {
+        mainHandler.post {
+            val safePos = positionMs.coerceAtLeast(0L)
+            adpcmState.reset()
+            chunker.reset()
+            exoPlayer.seekTo(safePos)
+            emitState()
+        }
+    }
+
+    fun removeTrackAt(index: Int) {
+        mainHandler.post {
+            if (index in 0 until exoPlayer.mediaItemCount) {
+                exoPlayer.removeMediaItem(index)
+                emitState()
+            }
+        }
+    }
+
+    fun clearQueue() {
+        mainHandler.post {
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+            adpcmState.reset()
+            chunker.reset()
+            emitState()
+        }
+    }
+
     fun pauseForCall() {
         mainHandler.post {
             wasPlayingBeforeCall = exoPlayer.isPlaying

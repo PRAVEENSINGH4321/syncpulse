@@ -25,8 +25,10 @@ import com.syncpulse.app.audio.capture.CaptureStatus
 import com.syncpulse.app.audio.capture.MediaAudioCaptureEngine
 import com.syncpulse.app.audio.player.AudioConstants
 import com.syncpulse.app.audio.player.LocalQueuePlayer
+import com.syncpulse.app.audio.player.SyncChimeGenerator
 import com.syncpulse.app.audio.player.SyncedPcmPlayer
 import com.syncpulse.app.callguard.CallGuardMonitor
+import com.syncpulse.app.network.sync.ImaAdpcmCodec
 import com.syncpulse.app.network.sync.LocalHotspotManager
 import com.syncpulse.app.network.sync.RoomHostServer
 import com.syncpulse.app.network.sync.SyncProtocol
@@ -61,6 +63,9 @@ class SyncPulseHostService : Service() {
     private var captureEngine: MediaAudioCaptureEngine? = null
     private var localQueuePlayer: LocalQueuePlayer? = null
     private var hostSpeakerPlayer: SyncedPcmPlayer? = null
+
+    @Volatile
+    private var targetLeadMs: Int = 180
 
     private var roomCode: String = ""
     private var sessionToken: String = ""
@@ -110,6 +115,14 @@ class SyncPulseHostService : Service() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Crucial: releasing LocalOnlyHotspotReservation when user swipes SyncPulse away
+        // prevents Android's SoftAP driver from getting wedged until reboot!
+        stopEverything()
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         stopEverything()
         sendExecutor.shutdownNow()
@@ -117,11 +130,35 @@ class SyncPulseHostService : Service() {
     }
 
     fun startOrRestartHotspot() {
+        val wifiOn = hotspotManager.isWifiEnabled()
+        if (!wifiOn && !hotspotManager.isApInterfaceActive()) {
+            app.updateHostState {
+                it.copy(
+                    isWifiEnabled = false,
+                    needsWifiPanel = true,
+                    isStartingHotspot = false,
+                    hotspotError = "Turn on Wi-Fi first so Android can start Local Hotspot, or enable Personal Hotspot."
+                )
+            }
+            return
+        }
+        app.updateHostState {
+            it.copy(
+                isWifiEnabled = wifiOn,
+                needsWifiPanel = false,
+                isStartingHotspot = true,
+                hotspotError = null,
+                statusMessage = "Starting Local Hotspot..."
+            )
+        }
         hotspotManager.startLocalOnlyHotspot { info ->
             val initialIp = hotspotManager.findBestLocalIpv4()
             app.updateHostState { state ->
                 state.copy(
                     hostIp = initialIp,
+                    isWifiEnabled = hotspotManager.isWifiEnabled(),
+                    needsWifiPanel = info.needsWifiOn,
+                    isStartingHotspot = false,
                     transportMode = if (info.active) NetworkTransportMode.LOCAL_HOTSPOT else NetworkTransportMode.LOCAL_WIFI,
                     hotspotActive = info.active,
                     hotspotSsid = info.ssid,
@@ -129,24 +166,25 @@ class SyncPulseHostService : Service() {
                     hotspotError = info.error,
                     statusMessage = when {
                         info.active -> "Local Hotspot active • Share QR or 4-digit code"
-                        info.error != null -> "Using local Wi-Fi network"
+                        info.needsWifiOn -> "Turn on Wi-Fi first"
+                        info.error != null -> "Using local Wi-Fi / Personal Hotspot"
                         else -> "Hotspot stopped • Using local Wi-Fi"
                     }
                 )
             }
             if (info.active) {
                 // SoftAP interfaces often receive their IPv4 address 500–2000ms after onStarted()
-                sendExecutor.execute {
+                safeSend {
                     repeat(12) {
                         val apIp = hotspotManager.findBestLocalIpv4(preferApOnly = true)
                         if (apIp.isNotBlank()) {
                             app.updateHostState { it.copy(hostIp = apIp) }
-                            return@execute
+                            return@safeSend
                         }
                         try {
                             Thread.sleep(350)
                         } catch (_: InterruptedException) {
-                            return@execute
+                            return@safeSend
                         }
                     }
                     val fallbackIp = hotspotManager.findBestLocalIpv4()
@@ -156,6 +194,10 @@ class SyncPulseHostService : Service() {
                 }
             }
         }
+    }
+
+    fun consumeWifiPanelRequest() {
+        app.updateHostState { it.copy(needsWifiPanel = false) }
     }
 
     fun stopHotspotAndUseWifi() {
@@ -176,14 +218,27 @@ class SyncPulseHostService : Service() {
 
     fun refreshLocalIp() {
         val ip = hotspotManager.findBestLocalIpv4()
-        app.updateHostState { it.copy(hostIp = ip) }
+        val wifiOn = hotspotManager.isWifiEnabled()
+        val apOn = hotspotManager.isApInterfaceActive()
+        app.updateHostState {
+            it.copy(
+                hostIp = ip,
+                isWifiEnabled = wifiOn,
+                statusMessage = when {
+                    it.hotspotActive -> "Local Hotspot active ($ip)"
+                    apOn -> "Personal Hotspot active ($ip)"
+                    wifiOn -> "Local Wi-Fi ready ($ip)"
+                    else -> "Wi-Fi & Hotspot are OFF"
+                }
+            )
+        }
     }
 
     fun switchToLocalSongQueue() {
         stopLiveMediaCapture()
         roomServer?.captureMode = CaptureMode.LOCAL_SONG_QUEUE
         roomServer?.isDrmBlocked = false
-        roomServer?.broadcastHostState()
+        safeSend { roomServer?.broadcastHostState() }
         app.updateHostState {
             it.copy(
                 captureMode = CaptureMode.LOCAL_SONG_QUEUE,
@@ -228,6 +283,73 @@ class SyncPulseHostService : Service() {
         localQueuePlayer?.skipPrevious()
     }
 
+    fun setTargetLeadMs(ms: Int) {
+        val clamped = ms.coerceIn(100, 350)
+        targetLeadMs = clamped
+        app.savedTargetLeadMs = clamped
+        app.updateHostState { it.copy(targetLeadMs = clamped) }
+    }
+
+    fun seekQueueTo(positionMs: Long) {
+        hostSpeakerPlayer?.clearBuffer()
+        localQueuePlayer?.seekTo(positionMs)
+    }
+
+    /**
+     * Broadcasts a soft 240 ms stereo sync calibration chime (C5 -> G5) scheduled
+     * identically on Host and all Clients so users can verify alignment by ear outdoors.
+     */
+    fun playSyncTestChime() {
+        val startHostUs = RoomHostServer.monotonicUs() + (targetLeadMs * 1_000L)
+        safeSend {
+            val chunks = SyncChimeGenerator.generateChunks()
+            val adpcmState = ImaAdpcmCodec.EncoderState()
+            val server = roomServer
+            chunks.forEachIndexed { idx, pcm ->
+                val targetUs = startHostUs + (idx * AudioConstants.FRAME_DURATION_MS * 1_000L)
+                hostSpeakerPlayer?.enqueue(targetUs, 0.0, pcm)
+                if (server != null && server.clientCount > 0) {
+                    val encoded = ImaAdpcmCodec.encodeStereo(pcm, AudioConstants.FRAME_SAMPLES, adpcmState)
+                    server.broadcastAudioChunk(
+                        encodedPayload = encoded,
+                        targetPlayAtHostUs = targetUs,
+                        chunkFrameSamples = AudioConstants.FRAME_SAMPLES
+                    )
+                }
+            }
+            app.setHostAmplitude(0.85f)
+        }
+        app.updateHostState { it.copy(statusMessage = "Played sync test chime") }
+    }
+
+    fun removeTrackAt(index: Int) {
+        if (index !in trackQueue.indices) return
+        trackQueue.removeAt(index)
+        localQueuePlayer?.removeTrackAt(index)
+        app.updateHostState {
+            it.copy(
+                queue = trackQueue.toList(),
+                currentTrackIndex = it.currentTrackIndex.coerceIn(0, (trackQueue.size - 1).coerceAtLeast(0))
+            )
+        }
+    }
+
+    fun clearQueue() {
+        trackQueue.clear()
+        localQueuePlayer?.clearQueue()
+        hostSpeakerPlayer?.clearBuffer()
+        app.updateHostState {
+            it.copy(
+                queue = emptyList(),
+                currentTrackIndex = 0,
+                isQueuePlaying = false,
+                currentPositionMs = 0L,
+                currentDurationMs = 0L,
+                statusMessage = "Song queue cleared"
+            )
+        }
+    }
+
     fun selectTrack(index: Int) {
         if (app.hostState.value.captureMode != CaptureMode.LOCAL_SONG_QUEUE) {
             switchToLocalSongQueue()
@@ -257,6 +379,7 @@ class SyncPulseHostService : Service() {
         hotspotManager.acquireMulticastLock()
 
         val generated = SyncProtocol.generateRoomCode(4)
+        targetLeadMs = app.savedTargetLeadMs
         roomCode = generated
         sessionToken = generated
         val ip = hotspotManager.findBestLocalIpv4()
@@ -302,6 +425,7 @@ class SyncPulseHostService : Service() {
                 transportMode = NetworkTransportMode.LOCAL_WIFI,
                 captureMode = CaptureMode.LOCAL_SONG_QUEUE,
                 queue = trackQueue.toList(),
+                targetLeadMs = targetLeadMs,
                 statusMessage = "Room ${SyncProtocol.formatRoomCode(roomCode)} live • Share QR to join"
             )
         }
@@ -315,17 +439,22 @@ class SyncPulseHostService : Service() {
                 if (app.hostState.value.captureMode != CaptureMode.LOCAL_SONG_QUEUE) return@LocalQueuePlayer
                 if (callGuard.isInterrupted) return@LocalQueuePlayer
 
-                val targetPlayAtHostUs = RoomHostServer.monotonicUs() + AudioConstants.TARGET_SYNC_LEAD_US
+                val targetPlayAtHostUs = RoomHostServer.monotonicUs() + (targetLeadMs * 1_000L)
                 hostSpeakerPlayer?.enqueue(targetPlayAtHostUs, 0.0, stereoPcm)
                 roomServer?.hostAmplitude = rms
-                app.updateHostState { it.copy(amplitude = rms) }
+                // Emit to dedicated throttled flow (avoids recomposing whole HostRoomScreen 50x/sec!)
+                app.setHostAmplitude(rms)
 
-                sendExecutor.execute {
-                    roomServer?.broadcastAudioChunk(
-                        encodedPayload = encodedAdpcm,
-                        targetPlayAtHostUs = targetPlayAtHostUs,
-                        chunkFrameSamples = frameSamples
-                    )
+                // Skip UDP broadcast scheduling entirely when no clients are connected
+                val server = roomServer
+                if (server != null && server.clientCount > 0) {
+                    safeSend {
+                        server.broadcastAudioChunk(
+                            encodedPayload = encodedAdpcm,
+                            targetPlayAtHostUs = targetPlayAtHostUs,
+                            chunkFrameSamples = frameSamples
+                        )
+                    }
                 }
             },
             onPlaybackChanged = { isPlaying, trackIndex, posMs, durMs ->
@@ -339,7 +468,10 @@ class SyncPulseHostService : Service() {
                         currentDurationMs = durMs
                     )
                 }
-                roomServer?.broadcastHostState()
+                // Dispatch network send OFF the main thread (fixes NetworkOnMainThreadException / UI lag!)
+                safeSend {
+                    roomServer?.broadcastHostState()
+                }
             }
         )
     }
@@ -383,15 +515,18 @@ class SyncPulseHostService : Service() {
         val engine = MediaAudioCaptureEngine(
             context = this,
             onEncodedChunk = { encodedPayload, frameSamples, rms ->
-                val targetPlayAtHostUs = RoomHostServer.monotonicUs() + AudioConstants.TARGET_SYNC_LEAD_US
+                val targetPlayAtHostUs = RoomHostServer.monotonicUs() + (targetLeadMs * 1_000L)
                 roomServer?.hostAmplitude = rms
-                app.updateHostState { it.copy(amplitude = rms) }
-                sendExecutor.execute {
-                    roomServer?.broadcastAudioChunk(
-                        encodedPayload = encodedPayload,
-                        targetPlayAtHostUs = targetPlayAtHostUs,
-                        chunkFrameSamples = frameSamples
-                    )
+                app.setHostAmplitude(rms)
+                val server = roomServer
+                if (server != null && server.clientCount > 0) {
+                    safeSend {
+                        server.broadcastAudioChunk(
+                            encodedPayload = encodedPayload,
+                            targetPlayAtHostUs = targetPlayAtHostUs,
+                            chunkFrameSamples = frameSamples
+                        )
+                    }
                 }
             },
             onStatusChanged = { status ->
@@ -450,6 +585,14 @@ class SyncPulseHostService : Service() {
         engine.start(projection)
     }
 
+    private fun safeSend(block: () -> Unit) {
+        if (sendExecutor.isShutdown) return
+        try {
+            sendExecutor.execute(block)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        }
+    }
+
     private fun handleHostCallStateChanged(isInterrupted: Boolean, reason: String) {
         roomServer?.isPausedByCall = isInterrupted
         hostSpeakerPlayer?.isHostPaused = isInterrupted
@@ -479,10 +622,12 @@ class SyncPulseHostService : Service() {
                 )
             }
         }
-        roomServer?.broadcastHostState()
+        safeSend { roomServer?.broadcastHostState() }
     }
 
     private fun stopEverything() {
+        // Close LocalOnlyHotspotReservation FIRST so Android releases SoftAP immediately!
+        hotspotManager.stopLocalOnlyHotspot()
         callGuard.stop()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             captureEngine?.stop()
@@ -495,9 +640,9 @@ class SyncPulseHostService : Service() {
         hostSpeakerPlayer = null
         roomServer?.stop()
         roomServer = null
-        hotspotManager.stopLocalOnlyHotspot()
         hotspotManager.releaseMulticastLock()
         releaseWakeLock()
+        app.setHostAmplitude(0f)
         app.updateHostState {
             HostUiState(hostName = app.deviceName)
         }
@@ -552,7 +697,7 @@ class SyncPulseHostService : Service() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SyncPulse::HostWakeLock").apply {
             setReferenceCounted(false)
-            acquire(6 * 60 * 60 * 1000L) // Up to 6h outdoor session
+            acquire(2 * 60 * 60 * 1000L) // Up to 2h; always released on stop/task removal
         }
     }
 

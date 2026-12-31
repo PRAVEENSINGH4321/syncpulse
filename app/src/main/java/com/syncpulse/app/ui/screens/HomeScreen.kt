@@ -36,6 +36,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -73,6 +74,13 @@ import com.syncpulse.app.ui.theme.TextSecondary
 fun HomeScreen(
     deviceName: String,
     permissions: PermissionStatusSnapshot,
+    activeHostRoomCode: String?,
+    activeHostClientCount: Int,
+    activeClientRoomCode: String?,
+    onReturnToHost: () -> Unit,
+    onEndActiveHost: () -> Unit,
+    onReturnToClient: () -> Unit,
+    onLeaveActiveClient: () -> Unit,
     onRenameDevice: (String) -> Unit,
     onHostRoom: () -> Unit,
     onJoinRoom: () -> Unit,
@@ -171,6 +179,98 @@ fun HomeScreen(
                     tint = LaserCyan,
                     modifier = Modifier.size(15.dp)
                 )
+            }
+
+            // Active Session banner (prevents invisible background hotspot/room after pressing Back)
+            if (!activeHostRoomCode.isNullOrBlank()) {
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    borderColor = DiscoMagenta.copy(alpha = 0.65f),
+                    backgroundColor = DiscoMagenta.copy(alpha = 0.14f),
+                    contentPadding = PaddingValues(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Hosting Room $activeHostRoomCode",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "$activeHostClientCount phone(s) synced • Hotspot active",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextSecondary
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = onEndActiveHost,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("End", color = CallMutedAmber)
+                            }
+                            Button(
+                                onClick = onReturnToHost,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = DiscoMagenta)
+                            ) {
+                                Text("Open", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            } else if (!activeClientRoomCode.isNullOrBlank()) {
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    borderColor = LaserCyan.copy(alpha = 0.65f),
+                    backgroundColor = LaserCyan.copy(alpha = 0.12f),
+                    contentPadding = PaddingValues(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Synced in Room $activeClientRoomCode",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "Audio sync running in background",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextSecondary
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = onLeaveActiveClient,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("Leave", color = CallMutedAmber)
+                            }
+                            Button(
+                                onClick = onReturnToClient,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = LaserCyan,
+                                    contentColor = ObsidianBlack
+                                )
+                            ) {
+                                Text("Open", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
             }
 
             // Hero headline

@@ -67,6 +67,9 @@ data class HostUiState(
     val tcpPort: Int = 47821,
     val transportMode: NetworkTransportMode = NetworkTransportMode.LOCAL_WIFI,
     val hotspotActive: Boolean = false,
+    val isStartingHotspot: Boolean = false,
+    val isWifiEnabled: Boolean = true,
+    val needsWifiPanel: Boolean = false,
     val hotspotSsid: String? = null,
     val hotspotPassphrase: String? = null,
     val hotspotError: String? = null,
@@ -82,6 +85,7 @@ data class HostUiState(
     val isQueuePlaying: Boolean = false,
     val currentPositionMs: Long = 0L,
     val currentDurationMs: Long = 0L,
+    val targetLeadMs: Int = 180,
     val statusMessage: String = "Ready to host offline",
     val errorMessage: String? = null
 ) {
@@ -132,7 +136,8 @@ data class ClientUiState(
     val statusMessage: String = "Not connected",
     val errorMessage: String? = null,
     val lastInvite: RoomInvite? = null,
-    val joinStep: Int = 0 // 0=idle, 1=checking Wi-Fi, 2=joining hotspot, 3=syncing room
+    val joinStep: Int = 0, // 0=idle, 1=checking Wi-Fi, 2=joining hotspot, 3=syncing room
+    val needsWifiPanel: Boolean = false
 )
 
 data class PermissionStatusSnapshot(

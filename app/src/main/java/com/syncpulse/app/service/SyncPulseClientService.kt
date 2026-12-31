@@ -81,10 +81,20 @@ class SyncPulseClientService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        leaveRoom()
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         leaveRoom()
         discoveryExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    fun consumeWifiPanelRequest() {
+        app.updateClientState { it.copy(needsWifiPanel = false) }
     }
 
     fun cancelConnection() {
@@ -126,10 +136,27 @@ class SyncPulseClientService : Service() {
                 hostName = normalizedInvite.hostName,
                 syncStatus = ClientSyncStatus.SYNCING,
                 errorMessage = null,
+                needsWifiPanel = false,
                 lastInvite = normalizedInvite,
                 joinStep = 1,
                 statusMessage = "Checking local Wi-Fi for room $cleanCode..."
             )
+        }
+
+        // Android 10+ blocks apps from turning Wi-Fi on silently — surface the floating Wi-Fi panel immediately!
+        if (!hotspotConnector.isWifiEnabled()) {
+            releaseWakeLock()
+            hotspotManager.releaseMulticastLock()
+            app.updateClientState {
+                it.copy(
+                    connectionState = ClientConnectionState.ERROR,
+                    joinStep = 0,
+                    needsWifiPanel = true,
+                    errorMessage = "Wi-Fi is turned OFF. Tap 'Turn On Wi-Fi' (1 tap), then tap Retry Auto-Connect.",
+                    statusMessage = "Turn on Wi-Fi first"
+                )
+            }
+            return
         }
 
         discoveryExecutor.execute {
@@ -178,8 +205,8 @@ class SyncPulseClientService : Service() {
                     passphrase = normalizedInvite.passphrase,
                     onConnected = { network, _ ->
                         if (joinAttemptId.get() != attemptId) return@connectToHotspot
-                        discoveryExecutor.execute {
-                            if (joinAttemptId.get() != attemptId) return@execute
+                        safeDiscoverExec {
+                            if (joinAttemptId.get() != attemptId) return@safeDiscoverExec
                             app.updateClientState {
                                 it.copy(joinStep = 3, statusMessage = "Hotspot connected! Joining room $cleanCode...")
                             }
@@ -206,7 +233,7 @@ class SyncPulseClientService : Service() {
                                 network = network,
                                 timeoutMs = 2200
                             )
-                            if (joinAttemptId.get() != attemptId) return@execute
+                            if (joinAttemptId.get() != attemptId) return@safeDiscoverExec
 
                             val resolvedIp = found?.hostIp
                                 ?: gatewayIp?.takeIf { it.isNotBlank() }
@@ -272,6 +299,14 @@ class SyncPulseClientService : Service() {
             network = network,
             timeoutMs = 1100
         )
+    }
+
+    private fun safeDiscoverExec(block: () -> Unit) {
+        if (discoveryExecutor.isShutdown) return
+        try {
+            discoveryExecutor.execute(block)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        }
     }
 
     private fun startUdpJoin(
@@ -380,6 +415,18 @@ class SyncPulseClientService : Service() {
             app.updateClientState { it.copy(errorMessage = "Enter the 4-digit room code shown on the host phone.") }
             return
         }
+        if (!hotspotConnector.isWifiEnabled()) {
+            app.updateClientState {
+                it.copy(
+                    connectionState = ClientConnectionState.ERROR,
+                    joinStep = 0,
+                    needsWifiPanel = true,
+                    errorMessage = "Wi-Fi is turned OFF. Turn on Wi-Fi and connect to the host's hotspot first.",
+                    statusMessage = "Turn on Wi-Fi first"
+                )
+            }
+            return
+        }
         promoteForeground()
         acquireWakeLock()
         hotspotManager.acquireMulticastLock()
@@ -433,15 +480,29 @@ class SyncPulseClientService : Service() {
         }
     }
 
+    fun reconnectLastRoom() {
+        val last = app.clientState.value.lastInvite
+        if (last != null) {
+            joinWithInvite(last)
+        } else {
+            val code = app.clientState.value.roomCode
+            if (code.length == 4) {
+                discoverAndJoinByCode(code)
+            }
+        }
+    }
+
     fun setManualOffsetMs(offsetMs: Int) {
         val clamped = offsetMs.coerceIn(-200, 200)
         pcmPlayer?.manualOffsetMs = clamped
+        app.savedManualOffsetMs = clamped
         app.updateClientState { it.copy(manualOffsetMs = clamped) }
     }
 
     fun setVolume(volume: Float) {
         val clamped = volume.coerceIn(0f, 1f)
         pcmPlayer?.volume = clamped
+        app.savedClientVolume = clamped
         app.updateClientState { it.copy(volume = clamped, isUserMuted = clamped == 0f) }
         pcmPlayer?.isUserMuted = clamped == 0f
     }
@@ -457,10 +518,11 @@ class SyncPulseClientService : Service() {
         hotspotConnector.disconnect()
         hotspotManager.releaseMulticastLock()
         releaseWakeLock()
+        app.setClientAmplitude(0f)
         app.updateClientState {
             ClientUiState(
-                manualOffsetMs = it.manualOffsetMs,
-                volume = it.volume
+                manualOffsetMs = app.savedManualOffsetMs,
+                volume = app.savedClientVolume
             )
         }
     }
@@ -475,19 +537,23 @@ class SyncPulseClientService : Service() {
                 val effectiveStatus = if (callGuard.isInterrupted) ClientSyncStatus.CALL_MUTED else syncStatus
                 clientEngine?.currentDriftMs = driftMs
                 clientEngine?.currentStatus = effectiveStatus
-                app.updateClientState {
-                    it.copy(
-                        driftMs = driftMs,
-                        syncStatus = effectiveStatus,
-                        amplitude = amp,
-                        statusMessage = when {
-                            it.isCallMuted -> "Call Muted — auto-resumes after call"
-                            it.isHostInCall -> "Host on a call — paused"
-                            effectiveStatus == ClientSyncStatus.TIGHTLY_LOCKED -> "Tightly locked"
-                            effectiveStatus == ClientSyncStatus.SYNCED -> "Synced"
-                            else -> "Syncing clocks..."
-                        }
-                    )
+                app.setClientAmplitude(amp)
+                val statusMsg = when {
+                    app.clientState.value.isCallMuted -> "Call Muted — auto-resumes after call"
+                    app.clientState.value.isHostInCall -> "Host on a call — paused"
+                    effectiveStatus == ClientSyncStatus.TIGHTLY_LOCKED -> "Tightly locked"
+                    effectiveStatus == ClientSyncStatus.SYNCED -> "Synced"
+                    else -> "Syncing clocks..."
+                }
+                val prev = app.clientState.value
+                if (prev.driftMs != driftMs || prev.syncStatus != effectiveStatus || prev.statusMessage != statusMsg) {
+                    app.updateClientState {
+                        it.copy(
+                            driftMs = driftMs,
+                            syncStatus = effectiveStatus,
+                            statusMessage = statusMsg
+                        )
+                    }
                 }
             }
         )
@@ -580,7 +646,7 @@ class SyncPulseClientService : Service() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SyncPulse::ClientWakeLock").apply {
             setReferenceCounted(false)
-            acquire(6 * 60 * 60 * 1000L)
+            acquire(2 * 60 * 60 * 1000L)
         }
     }
 

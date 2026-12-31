@@ -31,6 +31,12 @@ class HotspotClientConnector(context: Context) {
     private var activeCallback: ConnectivityManager.NetworkCallback? = null
     private var boundNetwork: Network? = null
 
+    fun isWifiEnabled(): Boolean = try {
+        wifiManager.isWifiEnabled
+    } catch (_: Exception) {
+        false
+    }
+
     /**
      * Connects to the specified hotspot SSID + WPA2 passphrase (if provided).
      * Calls [onConnected] with the bound Wi-Fi [Network] and discovered gateway IPv4 (if any),
@@ -46,6 +52,11 @@ class HotspotClientConnector(context: Context) {
         val cleanSsid = ssid.trim().removeSurrounding("\"")
         if (cleanSsid.isBlank()) {
             onFailed("Hotspot name (SSID) is missing from QR code.")
+            return
+        }
+
+        if (!isWifiEnabled()) {
+            onFailed("Wi-Fi is turned OFF. Tap 'Turn On Wi-Fi' first, then retry.")
             return
         }
 

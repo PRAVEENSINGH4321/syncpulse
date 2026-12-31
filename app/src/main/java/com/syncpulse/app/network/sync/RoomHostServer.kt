@@ -80,6 +80,9 @@ class RoomHostServer(
     @Volatile
     var hostAmplitude: Float = 0f
 
+    val clientCount: Int
+        get() = clients.size
+
     fun start() {
         if (!running.compareAndSet(false, true)) return
         if (executor.isShutdown) {

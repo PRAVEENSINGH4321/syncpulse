@@ -213,11 +213,11 @@ class SyncedPcmPlayer(
     }
 
     /**
-     * Gentle drift correction:
-     * 1) Within 12 ms: lock speed at 1.0f.
-     * 2) 12..25 ms: gentle 0.8% playback speed nudge.
-     * 3) 25..150 ms: subtle 2.5% playback speed nudge; if PlaybackParams is unsupported on the
-     *    device, falls back cleanly to crossfaded micro frame trim/pad (~2 ms per chunk).
+     * Gentle drift correction with hysteresis so audio stays smoothly locked with no blips:
+     * 1) Within 10 ms: relax speed back to 1.0f.
+     * 2) 15..30 ms: gentle 0.8% playback speed nudge.
+     * 3) 30..150 ms: subtle 2.4% playback speed nudge; if PlaybackParams is unsupported,
+     *    falls back to crossfaded micro frame trim/pad (~2 ms per chunk).
      */
     private fun applyDriftCorrection(
         track: AudioTrack,
@@ -226,13 +226,14 @@ class SyncedPcmPlayer(
         absDrift: Int
     ): ShortArray {
         val desiredRate = when {
-            absDrift < 12 -> 1.0f
-            absDrift <= 25 -> if (driftMs > 0) 1.008f else 0.992f
-            absDrift <= 150 -> if (driftMs > 0) 1.025f else 0.975f
+            absDrift < 10 -> 1.0f
+            absDrift <= 15 && currentPlaybackRate == 1.0f -> 1.0f // hysteresis deadband
+            absDrift <= 30 -> if (driftMs > 0) 1.008f else 0.992f
+            absDrift <= 150 -> if (driftMs > 0) 1.024f else 0.976f
             else -> 1.0f
         }
 
-        if (supportsRateParams) {
+        if (supportsRateParams && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
             if (abs(desiredRate - currentPlaybackRate) >= 0.004f) {
                 try {
                     val params = PlaybackParams().setSpeed(desiredRate).setPitch(1.0f)
@@ -245,8 +246,8 @@ class SyncedPcmPlayer(
             if (supportsRateParams) return samples
         }
 
-        // Fallback: micro frame trim/pad (~2 ms) only when drift exceeds 25 ms
-        if (absDrift <= 25) return samples
+        // Fallback: micro frame trim/pad (~2 ms) only when drift exceeds 30 ms
+        if (absDrift <= 30) return samples
         val totalFrames = samples.size / channels
         val deltaFrames = minOf(96, totalFrames / 8) // ~2 ms at 48 kHz
         return if (driftMs > 0) {
@@ -279,11 +280,13 @@ class SyncedPcmPlayer(
         val out = ShortArray((totalFrames + extraFrames) * channels)
         System.arraycopy(src, 0, out, 0, src.size)
         val lastBase = (totalFrames - 1) * channels
+        // Smooth cosine-like decay from exact last sample (avoids discontinuous 0.5x step click)
         for (f in 0 until extraFrames) {
-            val decay = 1f - (f.toFloat() / extraFrames.toFloat())
+            val t = (f + 1).toFloat() / (extraFrames + 1).toFloat()
+            val gain = 1f - (t * t)
             val dstBase = (totalFrames + f) * channels
             for (c in 0 until channels) {
-                out[dstBase + c] = (src[lastBase + c] * decay * 0.5f).toInt().toShort()
+                out[dstBase + c] = (src[lastBase + c] * gain).toInt().toShort()
             }
         }
         return out

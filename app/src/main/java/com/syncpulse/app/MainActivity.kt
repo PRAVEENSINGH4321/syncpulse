@@ -151,6 +151,24 @@ class MainActivity : ComponentActivity() {
                         HomeScreen(
                             deviceName = deviceName,
                             permissions = permissions,
+                            activeHostRoomCode = if (hostState.isHosting) hostState.roomCode else null,
+                            activeHostClientCount = hostState.clients.size,
+                            activeClientRoomCode = if (clientState.connectionState == ClientConnectionState.CONNECTED) {
+                                clientState.roomCode
+                            } else {
+                                null
+                            },
+                            onReturnToHost = { navController.navigate(ROUTE_HOST) },
+                            onEndActiveHost = {
+                                SyncPulseHostService.stopHost(this@MainActivity)
+                                unbindHostServiceSafe()
+                            },
+                            onReturnToClient = { navController.navigate(ROUTE_CLIENT) },
+                            onLeaveActiveClient = {
+                                clientService?.leaveRoom()
+                                SyncPulseClientService.leaveAndStop(this@MainActivity)
+                                unbindClientServiceSafe()
+                            },
                             onRenameDevice = { name ->
                                 app.deviceName = name
                                 deviceName = app.deviceName
@@ -177,6 +195,7 @@ class MainActivity : ComponentActivity() {
                         }
                         HostRoomScreen(
                             state = hostState,
+                            amplitudeFlow = app.hostAmplitude,
                             onEndRoom = {
                                 SyncPulseHostService.stopHost(this@MainActivity)
                                 unbindHostServiceSafe()
@@ -198,6 +217,9 @@ class MainActivity : ComponentActivity() {
                             },
                             onRefreshIp = {
                                 hostService?.refreshLocalIp()
+                            },
+                            onConsumeWifiPanel = {
+                                hostService?.consumeWifiPanelRequest()
                             },
                             onRequestLiveCapture = {
                                 val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -223,6 +245,21 @@ class MainActivity : ComponentActivity() {
                             },
                             onSelectTrack = { idx ->
                                 hostService?.selectTrack(idx)
+                            },
+                            onRemoveTrack = { idx ->
+                                hostService?.removeTrackAt(idx)
+                            },
+                            onClearQueue = {
+                                hostService?.clearQueue()
+                            },
+                            onSetTargetLeadMs = { ms ->
+                                hostService?.setTargetLeadMs(ms)
+                            },
+                            onSeekQueueTo = { posMs ->
+                                hostService?.seekQueueTo(posMs)
+                            },
+                            onPlayTestChime = {
+                                hostService?.playSyncTestChime()
                             }
                         )
                     }
@@ -258,6 +295,9 @@ class MainActivity : ComponentActivity() {
                             },
                             onCancelJoin = {
                                 clientService?.cancelConnection()
+                            },
+                            onConsumeWifiPanel = {
+                                clientService?.consumeWifiPanelRequest()
                             }
                         )
                     }
@@ -268,9 +308,11 @@ class MainActivity : ComponentActivity() {
                         }
                         ClientPlayerScreen(
                             state = clientState,
+                            amplitudeFlow = app.clientAmplitude,
                             onVolumeChange = { clientService?.setVolume(it) },
                             onToggleMute = { clientService?.toggleUserMute() },
                             onManualOffsetChange = { clientService?.setManualOffsetMs(it) },
+                            onReconnect = { clientService?.reconnectLastRoom() },
                             onLeaveRoom = {
                                 clientService?.leaveRoom()
                                 SyncPulseClientService.leaveAndStop(this@MainActivity)

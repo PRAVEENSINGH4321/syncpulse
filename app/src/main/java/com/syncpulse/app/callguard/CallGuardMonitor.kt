@@ -14,6 +14,7 @@ import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import androidx.annotation.RequiresApi
 import com.syncpulse.app.PermissionHelper
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -35,7 +36,7 @@ class CallGuardMonitor(
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val telephonyManager = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val callbackExecutor = Executors.newSingleThreadExecutor()
+    private var callbackExecutor: ExecutorService? = null
 
     private val started = AtomicBoolean(false)
     private var manageAudioFocus = false
@@ -92,7 +93,7 @@ class CallGuardMonitor(
         override fun run() {
             if (!started.get()) return
             updateAudioMode(audioManager.mode)
-            mainHandler.postDelayed(this, 600L)
+            mainHandler.postDelayed(this, 1200L)
         }
     }
 
@@ -102,6 +103,9 @@ class CallGuardMonitor(
     fun start(requestAudioFocus: Boolean) {
         if (!started.compareAndSet(false, true)) return
         manageAudioFocus = requestAudioFocus
+        if (callbackExecutor == null || callbackExecutor?.isShutdown == true) {
+            callbackExecutor = Executors.newSingleThreadExecutor()
+        }
 
         // Initial snapshot
         updateAudioMode(audioManager.mode)
@@ -148,6 +152,8 @@ class CallGuardMonitor(
             }
         }
         audioFocusRequest = null
+        callbackExecutor?.shutdownNow()
+        callbackExecutor = null
         telephonyInCall = false
         audioModeInCall = false
         focusLost = false
@@ -173,13 +179,14 @@ class CallGuardMonitor(
     @SuppressLint("MissingPermission")
     @RequiresApi(Build.VERSION_CODES.S)
     private fun registerApi31Telephony() {
+        val exec = callbackExecutor ?: return
         val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
             override fun onCallStateChanged(state: Int) {
                 handleCallState(state)
             }
         }
         telephonyCallback = cb
-        telephonyManager?.registerTelephonyCallback(callbackExecutor, cb)
+        telephonyManager?.registerTelephonyCallback(exec, cb)
     }
 
     @SuppressLint("MissingPermission")
@@ -210,18 +217,20 @@ class CallGuardMonitor(
 
     private fun registerAudioModeMonitor() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val exec = callbackExecutor ?: return
             val listener = AudioManager.OnModeChangedListener { mode ->
                 updateAudioMode(mode)
             }
             modeChangedListener = listener
             try {
-                audioManager.addOnModeChangedListener(callbackExecutor, listener)
+                audioManager.addOnModeChangedListener(exec, listener)
             } catch (_: Exception) {
                 mainHandler.post(modePollRunnable)
             }
+        } else {
+            // Polling fallback only on API < 31 where OnModeChangedListener does not exist
+            mainHandler.post(modePollRunnable)
         }
-        // Lightweight polling fallback guarantees detection on all OEM ROMs
-        mainHandler.post(modePollRunnable)
     }
 
     @RequiresApi(Build.VERSION_CODES.S)

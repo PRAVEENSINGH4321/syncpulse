@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Size
@@ -122,11 +123,31 @@ fun JoinRoomScreen(
     onBack: () -> Unit,
     onJoinInvite: (RoomInvite) -> Unit,
     onDiscoverByCode: (String) -> Unit,
-    onCancelJoin: () -> Unit
+    onCancelJoin: () -> Unit,
+    onConsumeWifiPanel: () -> Unit
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = QR Scan, 1 = 4-Digit Code / IP
+
+    LaunchedEffect(clientState.needsWifiPanel) {
+        if (clientState.needsWifiPanel) {
+            onConsumeWifiPanel()
+            try {
+                val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    Intent(Settings.Panel.ACTION_WIFI)
+                } else {
+                    Intent(Settings.ACTION_WIFI_SETTINGS)
+                }
+                context.startActivity(intent)
+            } catch (_: Exception) {
+                try {
+                    context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
     var hasCameraPermission by remember {
         mutableStateOf(PermissionHelper.hasPermission(context, Manifest.permission.CAMERA))
     }
@@ -334,14 +355,23 @@ fun JoinRoomScreen(
                             OutlinedButton(
                                 onClick = {
                                     try {
-                                        context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+                                        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                            Intent(Settings.Panel.ACTION_WIFI)
+                                        } else {
+                                            Intent(Settings.ACTION_WIFI_SETTINGS)
+                                        }
+                                        context.startActivity(intent)
                                     } catch (_: Exception) {
+                                        try {
+                                            context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+                                        } catch (_: Exception) {
+                                        }
                                     }
                                 },
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text("Wi-Fi Settings", color = TextPrimary)
+                                Text(if (clientState.statusMessage.contains("Wi-Fi", ignoreCase = true)) "Turn On Wi-Fi" else "Wi-Fi Settings", color = TextPrimary)
                             }
                             if (!failedPass.isNullOrBlank()) {
                                 OutlinedButton(
@@ -706,11 +736,13 @@ private fun OfflineQrScannerPreview(
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
+            keepScreenOn = true
         }
     }
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     val scanLock = remember { AtomicBoolean(false) }
     val invalidCooldownUntilMs = remember { AtomicLong(0L) }
+    val lastAnalyzeAtMs = remember { AtomicLong(0L) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
 
     LaunchedEffect(enabled) {
@@ -736,7 +768,7 @@ private fun OfflineQrScannerPreview(
                 val resolutionSelector = ResolutionSelector.Builder()
                     .setResolutionStrategy(
                         ResolutionStrategy(
-                            Size(1280, 720),
+                            Size(640, 480),
                             ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                         )
                     )
@@ -750,7 +782,11 @@ private fun OfflineQrScannerPreview(
                 analysis.setAnalyzer(analyzerExecutor) { imageProxy ->
                     try {
                         val now = SystemClock.elapsedRealtime()
-                        if (enabled && !scanLock.get() && now >= invalidCooldownUntilMs.get()) {
+                        // Throttle to ~5 fps (every 200ms) so QR scanning never heats up or lags the phone
+                        if (enabled && !scanLock.get() && now >= invalidCooldownUntilMs.get() &&
+                            now - lastAnalyzeAtMs.get() >= 200L
+                        ) {
+                            lastAnalyzeAtMs.set(now)
                             val text = QrCodeUtils.decodeQrFromImage(imageProxy)
                             if (!text.isNullOrBlank() && scanLock.compareAndSet(false, true)) {
                                 ContextCompat.getMainExecutor(context).execute {

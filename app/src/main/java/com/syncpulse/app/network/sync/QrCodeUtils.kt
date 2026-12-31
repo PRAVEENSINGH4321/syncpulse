@@ -13,16 +13,25 @@ import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 100% offline QR code encoder and CameraX frame decoder backed by pure-Java ZXing core.
- * - Uses pure black-on-white high-contrast QR codes for fast outdoor & screen-to-screen scans.
- * - Properly compacts strided Y-planes row-by-row so Samsung/Xiaomi/OnePlus cameras never fail.
- * - Falls back from HybridBinarizer to GlobalHistogramBinarizer for backlit OLED screens.
+ * Lightweight 100% offline QR code encoder and CameraX frame decoder backed by pure-Java ZXing core.
+ * - Reuses a scratch Y-plane buffer per thread to avoid GC lag on phones.
+ * - Runs fast decode on normal frames and enables TRY_HARDER only every 3rd frame to keep CPU cool.
+ * - Falls back from HybridBinarizer to GlobalHistogramBinarizer for glowing OLED screens.
  */
 object QrCodeUtils {
 
-    private val readerThreadLocal = object : ThreadLocal<MultiFormatReader>() {
+    private val frameCounter = AtomicInteger(0)
+
+    private val fastReaderLocal = object : ThreadLocal<MultiFormatReader>() {
+        override fun initialValue(): MultiFormatReader = MultiFormatReader().apply {
+            setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
+        }
+    }
+
+    private val hardReaderLocal = object : ThreadLocal<MultiFormatReader>() {
         override fun initialValue(): MultiFormatReader = MultiFormatReader().apply {
             setHints(
                 mapOf(
@@ -32,6 +41,8 @@ object QrCodeUtils {
             )
         }
     }
+
+    private val yBufferLocal = ThreadLocal<ByteArray>()
 
     fun generateQrBitmap(
         content: String,
@@ -56,12 +67,9 @@ object QrCodeUtils {
         }
     }
 
-    /**
-     * Decodes a QR code directly from a CameraX YUV_420_888 ImageProxy Y-plane.
-     * Caller must close imageProxy after this returns.
-     */
     fun decodeQrFromImage(image: ImageProxy): String? {
-        val reader = readerThreadLocal.get() ?: return null
+        val useHard = (frameCounter.incrementAndGet() % 3 == 0)
+        val reader = (if (useHard) hardReaderLocal.get() else fastReaderLocal.get()) ?: return null
         return try {
             val yPlane = image.planes.firstOrNull() ?: return null
             val width = image.width
@@ -87,22 +95,22 @@ object QrCodeUtils {
                 false
             )
 
-            // 1) HybridBinarizer handles uneven lighting outdoors
             try {
                 val res = reader.decodeWithState(BinaryBitmap(HybridBinarizer(source)))
-                if (!res?.text.isNullOrBlank()) return res.text
+                if (!res.text.isNullOrBlank()) return res.text
             } catch (_: Exception) {
             } finally {
                 reader.reset()
             }
 
-            // 2) GlobalHistogramBinarizer handles bright OLED phone screens with glare much better
-            try {
-                val res = reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(source)))
-                if (!res?.text.isNullOrBlank()) return res.text
-            } catch (_: Exception) {
-            } finally {
-                reader.reset()
+            if (useHard) {
+                try {
+                    val res = reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(source)))
+                    if (!res.text.isNullOrBlank()) return res.text
+                } catch (_: Exception) {
+                } finally {
+                    reader.reset()
+                }
             }
             null
         } catch (_: Exception) {
@@ -119,19 +127,22 @@ object QrCodeUtils {
         rowStride: Int,
         pixelStride: Int
     ): ByteArray? {
+        val needed = width * height
+        var out = yBufferLocal.get()
+        if (out == null || out.size != needed) {
+            out = ByteArray(needed)
+            yBufferLocal.set(out)
+        }
+
         val ro = buffer.duplicate()
         ro.rewind()
         val remaining = ro.remaining()
 
-        // Fast path: tightly packed single-byte Y-plane
-        if (pixelStride == 1 && rowStride == width && remaining >= width * height) {
-            val out = ByteArray(width * height)
-            ro.get(out, 0, width * height)
+        if (pixelStride == 1 && rowStride == width && remaining >= needed) {
+            ro.get(out, 0, needed)
             return out
         }
 
-        // General path: copy row-by-row safely (handles missing trailing stride padding on final row)
-        val out = ByteArray(width * height)
         for (row in 0 until height) {
             val rowStart = row * rowStride
             if (rowStart >= remaining) return null

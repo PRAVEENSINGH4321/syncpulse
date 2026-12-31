@@ -318,6 +318,7 @@ class RoomClientEngine(
                     is SyncProtocol.Packet.JoinAck -> {
                         if (packet.accepted) {
                             hostAddress = dgram.address
+                            clockSync.seedInitialOffset(packet.nowHostUs, recvUs)
                             if (ackReceived.compareAndSet(false, true)) {
                                 onConnected(packet, dgram.address)
                             }

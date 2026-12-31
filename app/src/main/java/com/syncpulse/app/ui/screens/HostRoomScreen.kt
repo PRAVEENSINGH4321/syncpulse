@@ -5,6 +5,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -31,6 +35,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.LibraryMusic
@@ -50,10 +55,11 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -74,13 +80,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.syncpulse.app.CaptureMode
 import com.syncpulse.app.ClientSyncStatus
 import com.syncpulse.app.ConnectedClientInfo
 import com.syncpulse.app.HostUiState
 import com.syncpulse.app.network.sync.QrCodeUtils
 import com.syncpulse.app.network.sync.SyncProtocol
-import com.syncpulse.app.ui.theme.BeatReactiveOrb
 import com.syncpulse.app.ui.theme.CallMutedAmber
 import com.syncpulse.app.ui.theme.DangerRose
 import com.syncpulse.app.ui.theme.DeepPlum
@@ -90,19 +98,23 @@ import com.syncpulse.app.ui.theme.ElectricPurple
 import com.syncpulse.app.ui.theme.ElevatedPlum
 import com.syncpulse.app.ui.theme.GlassCard
 import com.syncpulse.app.ui.theme.LaserCyan
+import com.syncpulse.app.ui.theme.LiveBeatReactiveOrb
 import com.syncpulse.app.ui.theme.ObsidianBlack
 import com.syncpulse.app.ui.theme.StatusPill
 import com.syncpulse.app.ui.theme.TextPrimary
 import com.syncpulse.app.ui.theme.TextSecondary
+import kotlinx.coroutines.flow.StateFlow
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HostRoomScreen(
     state: HostUiState,
+    amplitudeFlow: StateFlow<Float>,
     onEndRoom: () -> Unit,
     onStartHotspot: () -> Unit,
     onUseLocalWifi: () -> Unit,
     onRefreshIp: () -> Unit,
+    onConsumeWifiPanel: () -> Unit,
     onRequestLiveCapture: () -> Unit,
     onStopLiveCapture: () -> Unit,
     onSelectLocalQueueMode: () -> Unit,
@@ -110,14 +122,38 @@ fun HostRoomScreen(
     onToggleQueuePlayPause: () -> Unit,
     onSkipNext: () -> Unit,
     onSkipPrevious: () -> Unit,
-    onSelectTrack: (Int) -> Unit
+    onSelectTrack: (Int) -> Unit,
+    onRemoveTrack: (Int) -> Unit,
+    onClearQueue: () -> Unit,
+    onSetTargetLeadMs: (Int) -> Unit,
+    onSeekQueueTo: (Long) -> Unit,
+    onPlayTestChime: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var showQrSheet by remember { mutableStateOf(false) }
+
+    // Automatically refresh host IP when returning from Android Hotspot / Wi-Fi Settings
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                onRefreshIp()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(state.needsWifiPanel) {
+        if (state.needsWifiPanel) {
+            onConsumeWifiPanel()
+            openWifiPanel(context)
+        }
+    }
 
     val formattedCode = if (state.roomCode.isBlank()) "----" else SyncProtocol.formatRoomCode(state.roomCode)
 
-    DiscoBackdrop(accentIntensity = 0.85f + state.amplitude * 0.45f) {
+    DiscoBackdrop(accentIntensity = 1.0f) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -207,9 +243,9 @@ fun HostRoomScreen(
                 )
             }
 
-            // Central Beat-Reactive Orb + Orbiting Client Ring
-            BeatReactiveOrb(
-                amplitude = state.amplitude,
+            // Central Beat-Reactive Orb + Orbiting Client Ring (collects amplitude locally — zero full-screen lag)
+            LiveBeatReactiveOrb(
+                amplitudeFlow = amplitudeFlow,
                 primaryColor = ElectricPurple,
                 secondaryColor = DiscoMagenta,
                 clients = state.clients,
@@ -281,6 +317,19 @@ fun HostRoomScreen(
                             color = LaserCyan
                         )
                     }
+                    StatusPill(
+                        text = when {
+                            state.hotspotActive -> "Hotspot On"
+                            !state.isWifiEnabled && (state.hostIp.isBlank() || state.hostIp == "127.0.0.1") -> "Wi-Fi Off"
+                            else -> "Ready"
+                        },
+                        accentColor = when {
+                            state.hotspotActive -> LaserCyan
+                            !state.isWifiEnabled && (state.hostIp.isBlank() || state.hostIp == "127.0.0.1") -> CallMutedAmber
+                            else -> ElectricPurple
+                        },
+                        leadingDot = true
+                    )
                     IconButton(onClick = onRefreshIp) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
@@ -295,12 +344,14 @@ fun HostRoomScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     ModeSegmentButton(
-                        label = "Local Hotspot",
+                        label = if (state.isStartingHotspot) "Starting..." else "Local Hotspot",
                         icon = Icons.Rounded.WifiTethering,
                         selected = state.hotspotActive,
                         accent = DiscoMagenta,
                         modifier = Modifier.weight(1f),
-                        onClick = onStartHotspot
+                        onClick = {
+                            if (!state.isStartingHotspot) onStartHotspot()
+                        }
                     )
                     ModeSegmentButton(
                         label = "Local Wi-Fi",
@@ -309,6 +360,86 @@ fun HostRoomScreen(
                         accent = ElectricPurple,
                         modifier = Modifier.weight(1f),
                         onClick = onUseLocalWifi
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { openWifiPanel(context) },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Turn On Wi-Fi", style = MaterialTheme.typography.labelLarge, color = LaserCyan)
+                    }
+                    OutlinedButton(
+                        onClick = { openHotspotSettings(context) },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Hotspot Settings", style = MaterialTheme.typography.labelLarge, color = TextPrimary)
+                    }
+                }
+                Text(
+                    text = "Tip: Android 10+ requires 1 tap to toggle Wi-Fi or Personal Hotspot. If Local Hotspot acts up on your phone, use Hotspot Settings — it never needs a reboot.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Outdoor Sync Buffer",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = TextSecondary
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(120 to "Tight 120ms", 180 to "Balanced 180ms", 260 to "Outdoor 260ms").forEach { (ms, label) ->
+                        val selected = state.targetLeadMs == ms
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) LaserCyan.copy(alpha = 0.2f) else ElevatedPlum.copy(alpha = 0.65f))
+                                .border(
+                                    1.dp,
+                                    if (selected) LaserCyan.copy(alpha = 0.8f) else ElectricPurple.copy(alpha = 0.2f),
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable { onSetTargetLeadMs(ms) }
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = if (selected) LaserCyan else TextSecondary,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                ),
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onPlayTestChime,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, DiscoMagenta.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Play Sync Test Chime (All Phones)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = DiscoMagenta
                     )
                 }
                 if (state.hotspotActive && !state.hotspotSsid.isNullOrBlank()) {
@@ -411,17 +542,43 @@ fun HostRoomScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                     if (state.currentDurationMs > 0L) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        val progress = (state.currentPositionMs.toFloat() / state.currentDurationMs.toFloat()).coerceIn(0f, 1f)
-                        LinearProgressIndicator(
-                            progress = { progress },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(4.dp)
-                                .clip(CircleShape),
-                            color = LaserCyan,
-                            trackColor = ElevatedPlum
+                        Spacer(modifier = Modifier.height(6.dp))
+                        var isSeeking by remember { mutableStateOf(false) }
+                        var seekFraction by remember { mutableStateOf(0f) }
+                        val liveFraction = (state.currentPositionMs.toFloat() / state.currentDurationMs.toFloat()).coerceIn(0f, 1f)
+                        val displayedFraction = if (isSeeking) seekFraction else liveFraction
+                        Slider(
+                            value = displayedFraction,
+                            onValueChange = {
+                                isSeeking = true
+                                seekFraction = it
+                            },
+                            onValueChangeFinished = {
+                                onSeekQueueTo((seekFraction * state.currentDurationMs).toLong())
+                                isSeeking = false
+                            },
+                            colors = SliderDefaults.colors(
+                                thumbColor = LaserCyan,
+                                activeTrackColor = LaserCyan,
+                                inactiveTrackColor = ElevatedPlum
+                            ),
+                            modifier = Modifier.fillMaxWidth()
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = formatDurationMs((displayedFraction * state.currentDurationMs).toLong()),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                            Text(
+                                text = formatDurationMs(state.currentDurationMs),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(
@@ -482,6 +639,26 @@ fun HostRoomScreen(
 
                     if (state.queue.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${state.queue.size} track(s)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                            Text(
+                                text = "Clear Queue",
+                                style = MaterialTheme.typography.labelLarge.copy(color = CallMutedAmber),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onClearQueue() }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             state.queue.forEachIndexed { idx, track ->
                                 val isCurrent = idx == state.currentTrackIndex
@@ -493,7 +670,7 @@ fun HostRoomScreen(
                                             if (isCurrent) ElectricPurple.copy(alpha = 0.22f) else ElevatedPlum.copy(alpha = 0.55f)
                                         )
                                         .clickable { onSelectTrack(idx) }
-                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
@@ -510,6 +687,17 @@ fun HostRoomScreen(
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
                                     )
+                                    IconButton(
+                                        onClick = { onRemoveTrack(idx) },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = "Remove track",
+                                            tint = TextSecondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -569,18 +757,20 @@ fun HostRoomScreen(
         val inviteUri = remember(state.invite) { SyncProtocol.encodeInviteUri(state.invite) }
         val qrBitmap = remember(inviteUri) { QrCodeUtils.generateQrBitmap(inviteUri, sizePx = 640) }
 
-        // Temporarily boost screen brightness so client cameras lock onto the QR instantly
+        // Temporarily boost brightness & keep screen awake so client cameras scan effortlessly
         DisposableEffect(Unit) {
             val activity = context.findActivity()
             val window = activity?.window
             val lp = window?.attributes
             val originalBrightness = lp?.screenBrightness ?: -1f
             if (window != null && lp != null) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 lp.screenBrightness = 0.95f
                 window.attributes = lp
             }
             onDispose {
                 if (window != null) {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     val restore = window.attributes
                     restore.screenBrightness = originalBrightness
                     window.attributes = restore
@@ -880,4 +1070,42 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
+}
+
+private fun openWifiPanel(context: Context) {
+    try {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Intent(Settings.Panel.ACTION_WIFI)
+        } else {
+            Intent(Settings.ACTION_WIFI_SETTINGS)
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        try {
+            context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+        } catch (_: Exception) {
+        }
+    }
+}
+
+private fun formatDurationMs(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return "%d:%02d".format(mins, secs)
+}
+
+private fun openHotspotSettings(context: Context) {
+    val attempts = listOf(
+        Intent().setClassName("com.android.settings", "com.android.settings.TetherSettings"),
+        Intent(Settings.ACTION_WIRELESS_SETTINGS),
+        Intent(Settings.ACTION_SETTINGS)
+    )
+    for (intent in attempts) {
+        try {
+            context.startActivity(intent)
+            return
+        } catch (_: Exception) {
+        }
+    }
 }

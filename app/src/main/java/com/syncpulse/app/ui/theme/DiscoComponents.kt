@@ -31,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,6 +47,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.syncpulse.app.ClientSyncStatus
 import com.syncpulse.app.ConnectedClientInfo
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -177,6 +179,34 @@ fun StatusPill(
             )
         )
     }
+}
+
+/**
+ * Leaf wrapper that collects a throttled amplitude StateFlow inside itself so
+ * audio beats ONLY recompose the orb—never the surrounding screen, cards, or sliders.
+ */
+@Composable
+fun LiveBeatReactiveOrb(
+    amplitudeFlow: StateFlow<Float>,
+    primaryColor: Color,
+    secondaryColor: Color,
+    modifier: Modifier = Modifier,
+    clients: List<ConnectedClientInfo> = emptyList(),
+    showOrbitRing: Boolean = false,
+    isMutedOrPaused: Boolean = false,
+    centerContent: @Composable BoxScope.() -> Unit
+) {
+    val amplitude by amplitudeFlow.collectAsState()
+    BeatReactiveOrb(
+        amplitude = amplitude,
+        primaryColor = primaryColor,
+        secondaryColor = secondaryColor,
+        modifier = modifier,
+        clients = clients,
+        showOrbitRing = showOrbitRing,
+        isMutedOrPaused = isMutedOrPaused,
+        centerContent = centerContent
+    )
 }
 
 /**

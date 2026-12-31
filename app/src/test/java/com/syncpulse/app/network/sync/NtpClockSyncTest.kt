@@ -50,4 +50,15 @@ class NtpClockSyncTest {
         assertEquals(500.0, sync.clockOffsetMs, 1.0)
         assertEquals(1_000_000L, sync.hostToClientUs(1_500_000L))
     }
+
+    @Test
+    fun seedInitialOffsetAlignsBeforeFirstNtpSample() {
+        val sync = NtpClockSync()
+        sync.seedInitialOffset(hostNowUs = 10_000_000L, clientNowUs = 2_000_000L)
+        assertEquals(8_000.0, sync.clockOffsetMs, 0.01)
+        // Once NTP samples arrive, seedInitialOffset does not overwrite calibrated offset
+        sync.recordPong(2_000_000L, 10_010_000L, 10_011_000L, 2_021_000L)
+        sync.seedInitialOffset(hostNowUs = 99_000_000L, clientNowUs = 0L)
+        assertEquals(8_000.0, sync.clockOffsetMs, 5.0)
+    }
 }

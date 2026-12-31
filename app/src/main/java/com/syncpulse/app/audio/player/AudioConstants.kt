@@ -1,5 +1,7 @@
 package com.syncpulse.app.audio.player
 
+import kotlin.math.PI
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 object AudioConstants {
@@ -135,5 +137,42 @@ class PcmStereoChunker(
         val lo = bytes[offset].toInt() and 0xFF
         val hi = bytes[offset + 1].toInt()
         return ((hi shl 8) or lo).toShort()
+    }
+}
+
+/**
+ * Generates a soft, musical 240 ms (12 chunks × 20 ms) stereo sync calibration chime
+ * (A4 440 Hz -> A5 880 Hz double pulse with smooth envelope) played simultaneously on
+ * Host and all Clients so users can dial in Bluetooth offset accurately by ear outdoors.
+ */
+object SyncChimeGenerator {
+    fun generateChunks(
+        chunkCount: Int = 12,
+        frameSamples: Int = AudioConstants.FRAME_SAMPLES,
+        sampleRate: Int = AudioConstants.SAMPLE_RATE
+    ): List<ShortArray> {
+        val totalFrames = chunkCount * frameSamples
+        val chunks = ArrayList<ShortArray>(chunkCount)
+        for (c in 0 until chunkCount) {
+            val pcm = ShortArray(frameSamples * 2)
+            for (f in 0 until frameSamples) {
+                val globalFrame = c * frameSamples + f
+                val tSec = globalFrame.toDouble() / sampleRate.toDouble()
+                val progress = globalFrame.toDouble() / totalFrames.toDouble()
+                // Crisp double chime: soft clickless transient at start & octave chime halfway
+                val freq = if (progress < 0.45) 523.25 else 783.99 // C5 -> G5
+                val localProgress = if (progress < 0.45) progress / 0.45 else (progress - 0.45) / 0.55
+                val attack = (localProgress / 0.06).coerceIn(0.0, 1.0)
+                val decay = (1.0 - localProgress) * (1.0 - localProgress)
+                val env = attack * decay
+                val sample = (sin(2.0 * PI * freq * tSec) * env * 14_000.0).toInt()
+                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                    .toShort()
+                pcm[f * 2] = sample
+                pcm[f * 2 + 1] = sample
+            }
+            chunks.add(pcm)
+        }
+        return chunks
     }
 }

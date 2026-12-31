@@ -1,5 +1,9 @@
 package com.syncpulse.app.ui.screens
 
+import android.content.Context
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -29,6 +33,8 @@ import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.PhoneDisabled
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -38,18 +44,27 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.syncpulse.app.CaptureMode
+import com.syncpulse.app.ClientConnectionState
 import com.syncpulse.app.ClientSyncStatus
 import com.syncpulse.app.ClientUiState
 import com.syncpulse.app.network.sync.SyncProtocol
-import com.syncpulse.app.ui.theme.BeatReactiveOrb
 import com.syncpulse.app.ui.theme.CallMutedAmber
 import com.syncpulse.app.ui.theme.DangerRose
 import com.syncpulse.app.ui.theme.DiscoBackdrop
@@ -58,20 +73,42 @@ import com.syncpulse.app.ui.theme.ElectricPurple
 import com.syncpulse.app.ui.theme.ElevatedPlum
 import com.syncpulse.app.ui.theme.GlassCard
 import com.syncpulse.app.ui.theme.LaserCyan
+import com.syncpulse.app.ui.theme.LiveBeatReactiveOrb
 import com.syncpulse.app.ui.theme.StatusPill
 import com.syncpulse.app.ui.theme.TextPrimary
 import com.syncpulse.app.ui.theme.TextSecondary
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
 
 @Composable
 fun ClientPlayerScreen(
     state: ClientUiState,
+    amplitudeFlow: StateFlow<Float>,
     onVolumeChange: (Float) -> Unit,
     onToggleMute: () -> Unit,
     onManualOffsetChange: (Int) -> Unit,
+    onReconnect: () -> Unit,
     onLeaveRoom: () -> Unit
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isBluetoothOutput by remember { mutableStateOf(hasBluetoothAudioOutput(context)) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isBluetoothOutput = hasBluetoothAudioOutput(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val isDisconnected = state.connectionState == ClientConnectionState.ERROR ||
+        state.connectionState == ClientConnectionState.DISCONNECTED
+
     val badgeAccent = when {
+        isDisconnected -> DangerRose
         state.isCallMuted || state.isHostInCall -> CallMutedAmber
         state.syncStatus == ClientSyncStatus.TIGHTLY_LOCKED -> LaserCyan
         state.syncStatus == ClientSyncStatus.SYNCED -> ElectricPurple
@@ -79,6 +116,7 @@ fun ClientPlayerScreen(
     }
 
     val badgeLabel = when {
+        isDisconnected -> "Disconnected"
         state.isCallMuted -> "Call Muted"
         state.isHostInCall -> "Host on Call"
         state.syncStatus == ClientSyncStatus.TIGHTLY_LOCKED -> "Locked • ${state.oneWayDelayMs} ms"
@@ -88,7 +126,7 @@ fun ClientPlayerScreen(
 
     val formattedCode = if (state.roomCode.isBlank()) "----" else SyncProtocol.formatRoomCode(state.roomCode)
 
-    DiscoBackdrop(accentIntensity = 0.8f + state.amplitude * 0.5f) {
+    DiscoBackdrop(accentIntensity = 1.0f) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -122,6 +160,36 @@ fun ClientPlayerScreen(
                     accentColor = badgeAccent,
                     leadingDot = true
                 )
+            }
+
+            // Connection lost / reconnect banner
+            if (isDisconnected) {
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    borderColor = DangerRose.copy(alpha = 0.65f),
+                    backgroundColor = DangerRose.copy(alpha = 0.14f),
+                    contentPadding = PaddingValues(14.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = DangerRose)
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = state.errorMessage ?: "Lost connection to host room.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextPrimary
+                            )
+                        }
+                        Button(
+                            onClick = onReconnect,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = ElectricPurple),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Reconnect to Room", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
             }
 
             // Call Muted or Host Call Notice
@@ -185,9 +253,9 @@ fun ClientPlayerScreen(
                 }
             }
 
-            // Central Visualizer Orb
-            BeatReactiveOrb(
-                amplitude = state.amplitude,
+            // Central Visualizer Orb (collects amplitude locally — zero full-screen recomposition lag)
+            LiveBeatReactiveOrb(
+                amplitudeFlow = amplitudeFlow,
                 primaryColor = if (state.syncStatus == ClientSyncStatus.TIGHTLY_LOCKED) LaserCyan else ElectricPurple,
                 secondaryColor = DiscoMagenta,
                 showOrbitRing = false,
@@ -345,10 +413,32 @@ fun ClientPlayerScreen(
                     )
                 }
                 Text(
-                    text = "Slide negative to play earlier when using a Bluetooth speaker.",
+                    text = "Slide negative to play earlier when using a Bluetooth speaker (saved automatically).",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
+                if (isBluetoothOutput && state.manualOffsetMs == 0) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(DiscoMagenta.copy(alpha = 0.14f))
+                            .border(1.dp, DiscoMagenta.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Bluetooth audio detected",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = TextPrimary
+                        )
+                        TextButton(onClick = { onManualOffsetChange(-110) }) {
+                            Text("Try -110 ms", color = LaserCyan, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
                 Slider(
                     value = state.manualOffsetMs.toFloat(),
                     onValueChange = { onManualOffsetChange(it.roundToInt()) },
@@ -450,5 +540,20 @@ private fun NudgeButton(label: String, onClick: () -> Unit) {
         border = BorderStroke(1.dp, ElectricPurple.copy(alpha = 0.4f))
     ) {
         Text(label, style = MaterialTheme.typography.labelLarge, color = TextPrimary)
+    }
+}
+
+private fun hasBluetoothAudioOutput(context: Context): Boolean {
+    return try {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { device ->
+            device.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (
+                    device.type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
+                        device.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                    ))
+        }
+    } catch (_: Exception) {
+        false
     }
 }

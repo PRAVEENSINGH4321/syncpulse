@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,6 +19,20 @@ class SyncPulseApp : Application() {
 
     private val _clientState = MutableStateFlow(ClientUiState())
     val clientState: StateFlow<ClientUiState> = _clientState.asStateFlow()
+
+    // Dedicated high-frequency amplitude flows so audio beats ONLY recompose the orb,
+    // never the entire NavHost, cards, sliders, or QR bottom sheet.
+    private val _hostAmplitude = MutableStateFlow(0f)
+    val hostAmplitude: StateFlow<Float> = _hostAmplitude.asStateFlow()
+
+    private val _clientAmplitude = MutableStateFlow(0f)
+    val clientAmplitude: StateFlow<Float> = _clientAmplitude.asStateFlow()
+
+    @Volatile
+    private var lastHostAmpMs = 0L
+
+    @Volatile
+    private var lastClientAmpMs = 0L
 
     lateinit var deviceId: String
         private set
@@ -34,13 +49,32 @@ class SyncPulseApp : Application() {
             _hostState.update { it.copy(hostName = cleaned) }
         }
 
+    var savedManualOffsetMs: Int
+        get() = prefs.getInt("manual_offset_ms", 0).coerceIn(-200, 200)
+        set(value) {
+            prefs.edit().putInt("manual_offset_ms", value.coerceIn(-200, 200)).apply()
+        }
+
+    var savedClientVolume: Float
+        get() = prefs.getFloat("client_volume", 0.9f).coerceIn(0f, 1f)
+        set(value) {
+            prefs.edit().putFloat("client_volume", value.coerceIn(0f, 1f)).apply()
+        }
+
+    var savedTargetLeadMs: Int
+        get() = prefs.getInt("target_lead_ms", 180).coerceIn(100, 350)
+        set(value) {
+            prefs.edit().putInt("target_lead_ms", value.coerceIn(100, 350)).apply()
+        }
+
     override fun onCreate() {
         super.onCreate()
         instance = this
         deviceId = prefs.getString("device_id", null) ?: UUID.randomUUID().toString().also {
             prefs.edit().putString("device_id", it).apply()
         }
-        _hostState.update { it.copy(hostName = deviceName) }
+        _hostState.update { it.copy(hostName = deviceName, targetLeadMs = savedTargetLeadMs) }
+        _clientState.update { it.copy(manualOffsetMs = savedManualOffsetMs, volume = savedClientVolume) }
         createNotificationChannels()
     }
 
@@ -50,6 +84,22 @@ class SyncPulseApp : Application() {
 
     fun updateClientState(transform: (ClientUiState) -> ClientUiState) {
         _clientState.update(transform)
+    }
+
+    fun setHostAmplitude(value: Float) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastHostAmpMs >= 75L || value == 0f) {
+            lastHostAmpMs = now
+            _hostAmplitude.value = value.coerceIn(0f, 1f)
+        }
+    }
+
+    fun setClientAmplitude(value: Float) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastClientAmpMs >= 75L || value == 0f) {
+            lastClientAmpMs = now
+            _clientAmplitude.value = value.coerceIn(0f, 1f)
+        }
     }
 
     private fun defaultDeviceName(): String {

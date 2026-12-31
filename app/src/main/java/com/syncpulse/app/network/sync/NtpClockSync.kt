@@ -66,6 +66,18 @@ class NtpClockSync(private val windowSize: Int = 12) {
         }
     }
 
+    /**
+     * Seeds an immediate rough offset from JOIN_ACK.nowHostUs so the very first
+     * audio chunks don't get dropped before the NTP burst finishes converging.
+     */
+    fun seedInitialOffset(hostNowUs: Long, clientNowUs: Long) {
+        synchronized(lock) {
+            if (sampleCount == 0 && hostNowUs > 0L) {
+                clockOffsetUs = (hostNowUs - clientNowUs).toDouble()
+            }
+        }
+    }
+
     fun recordPong(t1Us: Long, t2Us: Long, t3Us: Long, t4Us: Long): Sample {
         val rawRtt = (t4Us - t1Us) - (t3Us - t2Us)
         val rtt = rawRtt.coerceAtLeast(0L)
